@@ -40,10 +40,13 @@ _last = [time.time()]
 def park_later():
     """After the answer is out: back to CPU RAM (under the judge lock, so the next case waits for it)."""
     def run():
-        with JUDGE.lock:
-            sec = JUDGE.park()
-        if sec:
-            log.info("parked on CPU in %.1f s", sec)
+        try:
+            with JUDGE.lock:
+                sec = JUDGE.park()
+            if sec:
+                log.info("parked on CPU in %.1f s", sec)
+        except BaseException as exc:  # noqa: BLE001  (the model was unloaded; the next case loads it again)
+            log.error("parking on CPU failed, model unloaded: %r", exc)
     if PARK:
         threading.Thread(target=run, daemon=True).start()
 
@@ -74,13 +77,13 @@ def judge_case(req):
             # panels in parallel; each is scored as soon as it is drawn (scoring needs the GPU, drawing the CPU)
             from concurrent.futures import as_completed
             futs = {}
-            for x in les:
-                k = int(x["label"])
-                job = dict(image=req["image"], label_map=req["label"], vessel=req["vessel"], vessel16=req.get("vessel16"),
-                           label=k, prob_max=x["prob_max"], prob_mean=x["prob_mean"], diameter=x["diameter"],
-                           png=os.path.join(req["out_dir"], "lesion_%d.png" % k), font=FONT)
-                futs[pool().submit(PN.draw_job, job)] = job
             try:
+                for x in les:                   # building and submitting the jobs is inside the guarded block too
+                    k = int(x["label"])
+                    job = dict(image=req["image"], label_map=req["label"], vessel=req["vessel"], vessel16=req.get("vessel16"),
+                               label=k, prob_max=x["prob_max"], prob_mean=x["prob_mean"], diameter=x["diameter"],
+                               png=os.path.join(req["out_dir"], "lesion_%d.png" % k), font=FONT)
+                    futs[pool().submit(PN.draw_job, job)] = job
                 for f in as_completed(futs):
                     job = futs[f]
                     k, title = f.result()
@@ -96,7 +99,13 @@ def judge_case(req):
                 for f in futs:
                     f.cancel()
                 wait(list(futs))
-                if isinstance(exc, BrokenProcessPool):     # a dead worker breaks the pool: the next request gets a new one
+                # a dead worker breaks the pool (BrokenProcessPool, also raised by submit); a shut-down pool refuses
+                # submit with RuntimeError: either way the next request gets a new pool
+                if isinstance(exc, (BrokenProcessPool, RuntimeError)) and _pool[0] is not None:
+                    try:
+                        _pool[0].shutdown(wait=True, cancel_futures=True)
+                    except Exception:  # noqa: BLE001
+                        pass
                     _pool[0] = None
                 raise
             out.sort(key=lambda d: d["label"])

@@ -27,6 +27,8 @@ import numpy as np
 import gate_r3b as G
 
 logger = logging.getLogger("aneurysm.r3b")
+LORA_THR = 2.0265     # O5g9_ax9_exp2w epoch 3, pooled 4-fold OOF q0.5 (lora519/report/oof5g9/oof_thresholds.csv)
+LORA_VOTE = 3
 
 
 def _post(url, payload, timeout):
@@ -34,6 +36,29 @@ def _post(url, payload, timeout):
     req = Request(url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"})
     with urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def check_judge_answer(res, labels):
+    """All or nothing: the judge's decisions for `labels`, or RuntimeError. The rule must be the evaluation's
+    (score > 2.0265, >= 3 of 4 folds); every vote / kill is recomputed from the four finite scores."""
+    if res.get("thr") != LORA_THR or res.get("vote") != LORA_VOTE:
+        raise RuntimeError("judge rule thr=%r vote=%r, expected %r / %r" % (res.get("thr"), res.get("vote"), LORA_THR, LORA_VOTE))
+    by = {}
+    for y in res["lesions"]:
+        by[int(y["label"])] = y
+    dec = {}
+    for k in labels:
+        j = by.get(k)
+        sc = j.get("scores") if isinstance(j, dict) else None
+        ok = (isinstance(sc, list) and len(sc) == 4
+              and all(isinstance(v, (int, float)) and not isinstance(v, bool) and np.isfinite(v) for v in sc))
+        if ok:
+            v = sum(x > LORA_THR for x in sc)
+            ok = j.get("votes") == v and j.get("kill") is (v >= LORA_VOTE)
+        if not ok:
+            raise RuntimeError("judge answer incomplete or inconsistent for lesion %s: %r" % (k, j))
+        dec[k] = j
+    return dec
 
 
 def synthseg_early(inf, process_dir, path_nnunet):
@@ -165,16 +190,7 @@ def stage_c(inf, process_dir, path_nnunet, path_normimg, aneurysm_model, syn_nat
                 out_dir=os.path.join(path_nnunet, "LoRA")), float(os.environ.get("ANEURYSM_LORA_TIMEOUT", "900")))
             if not res.get("ok"):
                 raise RuntimeError(res.get("error"))
-            # the whole answer is checked before any lesion takes a decision from it: all or nothing
-            by = {int(x["label"]): x for x in res["lesions"]}
-            dec = {}
-            for x in judged:
-                j = by.get(x["label"])
-                if (j is None or not isinstance(j.get("scores"), list) or len(j["scores"]) != 4
-                        or not isinstance(j.get("votes"), int) or not isinstance(j.get("kill"), bool)
-                        or j["kill"] != (j["votes"] >= 3)):
-                    raise RuntimeError("judge answer incomplete for lesion %s: %r" % (x["label"], j))
-                dec[x["label"]] = j
+            dec = check_judge_answer(res, [x["label"] for x in judged])
             for x in judged:
                 j = dec[x["label"]]
                 x.update(lora_scores=j["scores"], lora_votes=j["votes"], lora_kill=j["kill"])
