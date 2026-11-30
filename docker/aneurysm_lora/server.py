@@ -14,8 +14,9 @@ One request at a time (one GPU). Environment:
   LORA_PRELOAD    1 = load at start (default 1) LORA_IDLE_UNLOAD_S  unload after this many idle seconds (0 = never)
   LORA_SHARE_VISION 1 = run the vision tower once per panel (default 0)
   LORA_PANEL_WORKERS panels drawn in parallel worker processes (default 1)
-  LORA_PARK       cpu = keep the loaded model in CPU RAM between cases: moved to the GPU when a case comes (1.4 s),
-                  back after the answer is sent (2-3 s, while inference_aneurysm goes on to Stage D); '' = stay on GPU
+  LORA_PARK       cpu (default) = keep the loaded model in CPU RAM between cases: moved to the GPU when a case
+                  comes (1.4 s), back after the answer is sent (2-3 s, while inference_aneurysm goes on to
+                  Stage D); '' = stay on the GPU
 """
 import json
 import logging
@@ -35,7 +36,7 @@ ADAPTERS = dict(x.split("=", 1) for x in os.environ["LORA_ADAPTERS"].split(","))
 JUDGE = J.Judge(os.environ["LORA_MODEL_DIR"], ADAPTERS, share_vision=os.environ.get("LORA_SHARE_VISION", "0") == "1")
 FONT = os.environ["LORA_FONT"]
 IDLE = float(os.environ.get("LORA_IDLE_UNLOAD_S", "0"))
-PARK = os.environ.get("LORA_PARK", "") == "cpu"
+PARK = os.environ.get("LORA_PARK", "cpu") == "cpu"  # park on the CPU by default (the deployed mode)
 _last = [time.time()]
 
 

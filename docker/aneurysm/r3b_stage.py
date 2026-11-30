@@ -18,7 +18,9 @@ Env:
   ANEURYSM_LOC_THRESHOLDS      ICA:0.87,MCA:0.85,ACA:0.66,posterior:0.81   (strict >)
   ANEURYSM_LORA_URL            http://127.0.0.1:5008  ('' = no LoRA)
   ANEURYSM_LORA_TIMEOUT        900
-  ANEURYSM_LORA_FALLBACK       v4 (default): when the judge fails, apply the C.5 v4 neck filter instead
+  ANEURYSM_LORA_FALLBACK       fail (default): a LoRA judge failure fails the whole case (no results uploaded).
+                               Only the exact value "v4" opts out (apply the C.5 v4 neck filter instead), and
+                               even then the case fails if v4 cannot run. Any other value is treated as fail.
   ANEURYSM_GATE_PREDICT_MASK   ones (default, = evaluation) | range
 """
 import json
@@ -81,10 +83,14 @@ def synthseg_early(inf, process_dir, path_nnunet):
             dst = os.path.join(path_nnunet, "SynthSEG.nii.gz")
             if not os.path.exists(dst):
                 shutil.copy(native, dst)
-        logger.info("[r3b] synthseg %s (%.0fs)", "ok" if native else "no native output", time.time() - t)
+        if native:
+            logger.info("[r3b] synthseg ok (%.0fs)", time.time() - t)
+        else:
+            logger.warning("[r3b] synthseg returned no native output (%.0fs): lines fall back to the"
+                           " brain-mask bottom", time.time() - t)
         return native
     except Exception as exc:  # noqa: BLE001
-        logger.warning("[r3b] synthseg failed (%s): lines fall back to the brain-mask bottom", exc)
+        logger.warning("[r3b] synthseg failed, lines fall back to the brain-mask bottom: %s", exc, exc_info=True)
         return None
 
 
@@ -155,6 +161,14 @@ def stage_c(inf, process_dir, path_nnunet, path_vessel_dir, path_normimg, aneury
     T, L, brain, syn, syn_native = ctx["T"], ctx["L"], ctx["brain"], ctx["syn"], ctx["syn_native"]
     ax, sign = L["si_axis"], L["si_sign"]
     t_all = time.time()
+    # Invalidate any prediction from an earlier attempt up front, before this run recomputes, so a crash anywhere
+    # in Stage C (above all the LoRA request) cannot leave a stale Pred.nii.gz for a later postprocess-only call;
+    # the new one is published by atomic rename only on success.
+    pred = os.path.join(path_nnunet, "Pred.nii.gz")
+    partial = os.path.join(path_nnunet, "Pred.partial.nii.gz")
+    for pth in (pred, partial):
+        if os.path.exists(pth):
+            os.remove(pth)
     th = G.parse_thresholds(os.environ.get("ANEURYSM_LOC_THRESHOLDS", "ICA:0.87,MCA:0.85,ACA:0.66,posterior:0.81"))
     d_out = path_vessel_dir
 
@@ -232,34 +246,61 @@ def stage_c(inf, process_dir, path_nnunet, path_vessel_dir, path_normimg, aneury
     for new, x in enumerate(kept, 1):
         out[lab == x["label"]] = new
         x["final_label"] = new
-    nib.save(inf.nii_replace(prob_nii, out.astype(int)), os.path.join(path_nnunet, "Pred.nii.gz"))
-    fallback = None
-    if lora["status"] == "failed" and os.environ.get("ANEURYSM_LORA_FALLBACK", "v4") == "v4":
-        # without the judge, the scan-edge lesions it would remove are dropped by the C.5 v4 neck filter, as before
-        # r3b. It needs a usable SynthSeg (on the brain-mask grid); without one the study goes on unfiltered, the
-        # same as the legacy pipeline when SynthSeg fails, and the record says so.
-        if syn is not None:
-            fallback = inf._apply_neck_filter(process_dir, syn_native, int(os.environ.get("ANEURYSM_BRAIN_Z_MARGIN", "5")),
-                                              os.path.join(path_nnunet, "brain_mask.nii.gz"),
-                                              int(os.environ.get("ANEURYSM_BRAIN_MASK_Z_MARGIN", "6")),
-                                              rule=os.environ.get("ANEURYSM_NECK_RULE", "trusted"))
-        applied = bool(fallback) and "cutoff" in fallback
-        lora["fallback"] = "v4" if applied else "none (no usable SynthSeg)"
-        if applied:                     # the record follows Pred.nii.gz: labels v4 dropped / renumbered
-            dropped, ren = set(fallback.get("dropped") or []), fallback.get("renumbered") or {}
-            for x in kept:
-                if x["final_label"] in dropped:
-                    x.update(final_label=None, dropped_by_v4=True)
-                else:
-                    x["final_label"] = ren.get(x["final_label"], x["final_label"])
-            logger.warning("[r3b] LoRA unavailable: C.5 v4 applied instead: dropped=%s", fallback.get("dropped"))
-        else:
-            logger.error("[r3b] LoRA unavailable and C.5 v4 could not run (%s): lesions above their thresholds kept unfiltered",
-                         (fallback or {}).get("reason", "no usable SynthSeg"))
-    T["total_c"] = round(time.time() - t_all, 1)
-    rec = dict(pipeline="r3b", lines=L, thresholds=th, lesions=les, lora=lora, fallback_v4=fallback, timing=T)
-    with open(os.path.join(path_nnunet, "aneurysm_gate.json"), "w", encoding="utf-8") as fo:
-        json.dump(rec, fo, ensure_ascii=False, indent=1, default=str)
-    logger.info("[r3b] top4 %d, above threshold %d, LoRA removed %d, final %d | %s",
-                len(les), len(judged), sum(1 for x in judged if x.get("lora_kill")), len(kept), T)
-    return rec
+    # Build Pred.nii.gz (the file postprocess consumes) under a private temp name and move it into place with an
+    # atomic rename only once the result is valid, so a crash, a kill or an os.remove failure cannot leave an
+    # unjudged prediction at Pred.nii.gz. A stale one from an earlier attempt was already cleared at the top of
+    # stage_c.
+    published = False
+    try:
+        nib.save(inf.nii_replace(prob_nii, out.astype(int)), partial)
+        fallback = None
+        lora_policy = os.environ.get("ANEURYSM_LORA_FALLBACK", "fail")
+        lora["policy"] = lora_policy
+        if lora["status"] == "failed" and lora_policy == "v4":
+            # without the judge, the scan-edge lesions it would remove are dropped by the C.5 v4 neck filter, as
+            # before r3b. It needs a usable SynthSeg (on the brain-mask grid); without one v4 cannot run and the
+            # judge failure stands. _apply_neck_filter rewrites Pred.nii.gz by name, so move the temp into place for
+            # it; if it cannot run the file is dropped again below and the case fails.
+            os.replace(partial, pred)
+            if syn is not None:
+                fallback = inf._apply_neck_filter(process_dir, syn_native, int(os.environ.get("ANEURYSM_BRAIN_Z_MARGIN", "5")),
+                                                  os.path.join(path_nnunet, "brain_mask.nii.gz"),
+                                                  int(os.environ.get("ANEURYSM_BRAIN_MASK_Z_MARGIN", "6")),
+                                                  rule=os.environ.get("ANEURYSM_NECK_RULE", "trusted"))
+            applied = bool(fallback) and "cutoff" in fallback
+            lora["fallback"] = "v4" if applied else "none (no usable SynthSeg)"
+            if applied:                 # the record follows Pred.nii.gz: labels v4 dropped / renumbered
+                dropped, ren = set(fallback.get("dropped") or []), fallback.get("renumbered") or {}
+                for x in kept:
+                    if x["final_label"] in dropped:
+                        x.update(final_label=None, dropped_by_v4=True)
+                    else:
+                        x["final_label"] = ren.get(x["final_label"], x["final_label"])
+                logger.warning("[r3b] LoRA unavailable: C.5 v4 applied instead: dropped=%s", fallback.get("dropped"))
+            else:
+                logger.error("[r3b] LoRA unavailable and C.5 v4 could not run (%s): the judge failure stands, failing the case",
+                             (fallback or {}).get("reason", "no usable SynthSeg"))
+        T["total_c"] = round(time.time() - t_all, 1)
+        rec = dict(pipeline="r3b", lines=L, thresholds=th, lesions=les, lora=lora, fallback_v4=fallback, timing=T)
+        with open(os.path.join(path_nnunet, "aneurysm_gate.json"), "w", encoding="utf-8") as fo:
+            json.dump(rec, fo, ensure_ascii=False, indent=1, default=str)
+        logger.info("[r3b] top4 %d, above threshold %d, LoRA removed %d, final %d | %s",
+                    len(les), len(judged), sum(1 for x in judged if x.get("lora_kill")), len(kept), T)
+        # fail-closed: a judge failure fails the case unless an explicit v4 fallback was actually applied. Any other
+        # policy value (fail, a typo, empty) fails too.
+        v4_applied = lora_policy == "v4" and bool(fallback) and "cutoff" in fallback
+        if lora["status"] == "failed" and not v4_applied:
+            raise RuntimeError("LoRA judge failed (policy=%r, no v4 fallback applied); case marked failed: %s"
+                               % (lora_policy, lora.get("error")))
+        if os.path.exists(partial):     # a valid result without v4: publish atomically (v4 already placed its file)
+            os.replace(partial, pred)
+        published = True
+        return rec
+    finally:
+        if not published:               # failed or raised: leave no prediction, and no temp, behind
+            for pth in (pred, partial):
+                if os.path.exists(pth):
+                    try:
+                        os.remove(pth)
+                    except OSError:
+                        logger.error("[r3b] could not remove %s after a failed case", pth)
