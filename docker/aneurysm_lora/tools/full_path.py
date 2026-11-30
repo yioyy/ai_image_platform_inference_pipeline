@@ -11,6 +11,7 @@ import glob
 import json
 import logging
 import os
+import re
 import shutil
 import sys
 import time
@@ -18,14 +19,30 @@ import time
 cases = json.load(open(sys.argv[1]))
 root = os.path.realpath(sys.argv[2])
 # Hard stops, not asserts (python -O drops those): nothing of this test may reach the platform.
+SCRATCH = "/data/tmp/"                 # the only place this test writes (OUT_ROOT strictly below it)
 if os.environ.get("AI_APP_INFERENCE_COMPLETE") or os.environ.get("UPLOAD_DATA_JSON_URL"):
     sys.exit("platform URLs must be unset in this test")
-_up = os.path.realpath(os.environ.get("RADX_UPLOAD_DIR", "/nonexistent"))
-if not _up.startswith(root + os.sep):
-    sys.exit("RADX_UPLOAD_DIR must be inside OUT_ROOT (%s), got %s" % (root, _up))
-if root.startswith("/home/david/ai-inference-result") or root.startswith("/home/david/ai-hot") or \
-        root.startswith("/home/david/pipeline"):
-    sys.exit("OUT_ROOT must not be a live pipeline folder: %s" % root)
+if not root.startswith(SCRATCH) or root.count(os.sep) < 4:
+    sys.exit("OUT_ROOT must be a folder below %s, got %s" % (SCRATCH, root))
+UPLOAD = os.path.join(root, "upload")
+if os.environ.get("RADX_UPLOAD_DIR") != UPLOAD:
+    sys.exit("RADX_UPLOAD_DIR must be exactly %s" % UPLOAD)
+SAFE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+for c in cases:
+    if not SAFE.match(c["case"]) or ".." in c["case"]:
+        sys.exit("unsafe case id: %r" % c["case"])
+if os.environ.get("FULL_PATH_CHECK_ONLY") == "1":
+    print("GUARDS_OK")
+    sys.exit(0)
+os.makedirs(root, exist_ok=True)
+for sub in ("upload", "Deep_Aneurysm", "output"):
+    q = os.path.join(root, sub)
+    if os.path.islink(q):
+        sys.exit("%s is a symlink" % q)
+# a fresh upload folder every run: nothing in it (no symlink to a live folder) predates this run
+if os.path.isdir(UPLOAD):
+    shutil.rmtree(UPLOAD)
+os.makedirs(UPLOAD)
 sys.path.insert(0, "/app")
 import inference as I  # noqa: E402
 import preprocess as PRE  # noqa: E402
