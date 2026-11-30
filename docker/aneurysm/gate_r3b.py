@@ -111,14 +111,15 @@ def brain_normalise(raw, brain):
 
 # ------------------------------------------------------------------ territory (loc_assign.one)
 def vessel4_on(v16_img, ref_img):
-    """Vessel16 -> 4 territories, on ref's voxel grid (reoriented like loc_assign.load_v4)."""
+    """Vessel16 -> 4 territories, on ref's voxel grid: the array as is when the grids are the same (shape and affine),
+    otherwise nearest-neighbour onto ref by the two affines (a pure flip / axis swap comes out exact, as
+    loc_assign.load_v4's reorientation)."""
     v = np.rint(np.asanyarray(v16_img.dataobj)).astype(np.int16)
-    if nib.aff2axcodes(v16_img.affine) != nib.aff2axcodes(ref_img.affine):
-        o = nib.orientations.ornt_transform(nib.orientations.io_orientation(v16_img.affine),
-                                            nib.orientations.io_orientation(ref_img.affine))
-        v = nib.orientations.apply_orientation(v, o)
-    if v.shape != ref_img.shape[:3]:
-        raise RuntimeError("Vessel16 shape %s vs %s" % (v.shape, ref_img.shape[:3]))
+    if v.shape != ref_img.shape[:3] or not np.allclose(v16_img.affine, ref_img.affine, atol=1e-3):
+        M = np.linalg.inv(v16_img.affine) @ ref_img.affine
+        ijk = np.indices(ref_img.shape[:3]).reshape(3, -1).astype(np.float64)
+        s = M[:3, :3] @ ijk + M[:3, 3:]
+        v = ndimage.map_coordinates(v, s, order=0, cval=0).reshape(ref_img.shape[:3]).astype(np.int16)
     v4 = np.zeros(v.shape, np.int16)
     for a, b in V16_TO_4.items():
         v4[v == a] = b
@@ -127,7 +128,7 @@ def vessel4_on(v16_img, ref_img):
 
 def territory(lab, k, v4):
     """1 ICA / 2 MCA / 3 ACA / 4 posterior of lesion k: most covered 4-label value, dilating until one is reached."""
-    objs = ndimage.find_objects(lab == k)
+    objs = ndimage.find_objects((lab == k).astype(np.int8))       # int: newer scipy refuses a bool array
     if not objs or objs[0] is None:
         raise RuntimeError("lesion %d empty" % k)
     sl = objs[0]

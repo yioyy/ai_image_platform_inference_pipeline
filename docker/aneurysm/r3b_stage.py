@@ -139,7 +139,10 @@ def stage_c(inf, process_dir, path_nnunet, path_normimg, aneurysm_model, syn_nat
         k = int(r.Pred_label)
         tid, dil = G.territory(lab, k, v4)
         tname = G.TERRITORIES[tid - 1] if tid else None
-        thr = th[tname] if tname else min(th.values())
+        # no territory (no Vessel16 label reached): never seen in the evaluation; take the strictest threshold
+        thr = th[tname] if tname else max(th.values())
+        if not tname:
+            logger.warning("[r3b] lesion %d reaches no Vessel16 territory: strictest threshold %.2f", k, thr)
         les.append(dict(label=k, prob_max=float(r.Pred_max), prob_mean=float(r.Pred_mean), diameter=float(r.Pred_diameter),
                         territory=tname, dilation=int(dil), threshold=thr, above=bool(float(r.Pred_max) > thr)))
     T["cut_filter_territory"] = round(time.time() - t, 1)
@@ -162,9 +165,18 @@ def stage_c(inf, process_dir, path_nnunet, path_normimg, aneurysm_model, syn_nat
                 out_dir=os.path.join(path_nnunet, "LoRA")), float(os.environ.get("ANEURYSM_LORA_TIMEOUT", "900")))
             if not res.get("ok"):
                 raise RuntimeError(res.get("error"))
+            # the whole answer is checked before any lesion takes a decision from it: all or nothing
             by = {int(x["label"]): x for x in res["lesions"]}
+            dec = {}
             for x in judged:
-                j = by[x["label"]]
+                j = by.get(x["label"])
+                if (j is None or not isinstance(j.get("scores"), list) or len(j["scores"]) != 4
+                        or not isinstance(j.get("votes"), int) or not isinstance(j.get("kill"), bool)
+                        or j["kill"] != (j["votes"] >= 3)):
+                    raise RuntimeError("judge answer incomplete for lesion %s: %r" % (x["label"], j))
+                dec[x["label"]] = j
+            for x in judged:
+                j = dec[x["label"]]
                 x.update(lora_scores=j["scores"], lora_votes=j["votes"], lora_kill=j["kill"])
             lora = dict(status="ok", timing=res.get("timing"))
         except Exception as exc:  # noqa: BLE001
@@ -180,12 +192,28 @@ def stage_c(inf, process_dir, path_nnunet, path_normimg, aneurysm_model, syn_nat
         x["final_label"] = new
     nib.save(inf.nii_replace(prob_nii, out.astype(int)), os.path.join(path_nnunet, "Pred.nii.gz"))
     fallback = None
-    if lora["status"] == "failed" and os.environ.get("ANEURYSM_LORA_FALLBACK", "v4") == "v4" and syn_native:
-        fallback = inf._apply_neck_filter(process_dir, syn_native, int(os.environ.get("ANEURYSM_BRAIN_Z_MARGIN", "5")),
-                                          os.path.join(path_nnunet, "brain_mask.nii.gz"),
-                                          int(os.environ.get("ANEURYSM_BRAIN_MASK_Z_MARGIN", "6")),
-                                          rule=os.environ.get("ANEURYSM_NECK_RULE", "trusted"))
-        logger.warning("[r3b] LoRA unavailable: C.5 v4 applied instead: dropped=%s", fallback.get("dropped"))
+    if lora["status"] == "failed" and os.environ.get("ANEURYSM_LORA_FALLBACK", "v4") == "v4":
+        # without the judge, the scan-edge lesions it would remove are dropped by the C.5 v4 neck filter, as before
+        # r3b. It needs a usable SynthSeg (on the brain-mask grid); without one the study goes on unfiltered, the
+        # same as the legacy pipeline when SynthSeg fails, and the record says so.
+        if syn is not None:
+            fallback = inf._apply_neck_filter(process_dir, syn_native, int(os.environ.get("ANEURYSM_BRAIN_Z_MARGIN", "5")),
+                                              os.path.join(path_nnunet, "brain_mask.nii.gz"),
+                                              int(os.environ.get("ANEURYSM_BRAIN_MASK_Z_MARGIN", "6")),
+                                              rule=os.environ.get("ANEURYSM_NECK_RULE", "trusted"))
+        applied = bool(fallback) and "cutoff" in fallback
+        lora["fallback"] = "v4" if applied else "none (no usable SynthSeg)"
+        if applied:                     # the record follows Pred.nii.gz: labels v4 dropped / renumbered
+            dropped, ren = set(fallback.get("dropped") or []), fallback.get("renumbered") or {}
+            for x in kept:
+                if x["final_label"] in dropped:
+                    x.update(final_label=None, dropped_by_v4=True)
+                else:
+                    x["final_label"] = ren.get(x["final_label"], x["final_label"])
+            logger.warning("[r3b] LoRA unavailable: C.5 v4 applied instead: dropped=%s", fallback.get("dropped"))
+        else:
+            logger.error("[r3b] LoRA unavailable and C.5 v4 could not run (%s): lesions above their thresholds kept unfiltered",
+                         (fallback or {}).get("reason", "no usable SynthSeg"))
     T["total"] = round(time.time() - t_all, 1)
     rec = dict(pipeline="r3b", lines=L, thresholds=th, lesions=les, lora=lora, fallback_v4=fallback, timing=T)
     with open(os.path.join(path_nnunet, "aneurysm_gate.json"), "w", encoding="utf-8") as fo:

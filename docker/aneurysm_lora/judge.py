@@ -47,6 +47,7 @@ class Judge:
     def __init__(self, model_dir, adapter_dirs, share_vision=False):
         self.model_dir, self.adapter_dirs, self.share_vision = model_dir, dict(adapter_dirs), share_vision
         self.model = None
+        self.on_gpu = False
         self.lock = threading.Lock()
         self.load_sec = None
 
@@ -73,6 +74,7 @@ class Judge:
         self.ids = [i[0] for i in ids]
         self.cap = getattr(model.config.get_text_config(), "final_logit_softcapping", None)
         self._wrap_vision()
+        self.on_gpu = True
         torch.cuda.synchronize()
         self.load_sec = dict(base=round(t_base, 1), total=round(time.time() - t0, 1),
                              vram_gb=round(torch.cuda.memory_allocated() / 1e9, 2))
@@ -82,9 +84,32 @@ class Judge:
         if self.model is None:
             return
         self.model = None
+        self.on_gpu = False
         import gc
         gc.collect()
         torch.cuda.empty_cache()
+
+    # ------------------------------------------------------------------ park on the CPU between cases
+    # Measured on david (3090, PCIe 4.0 x16, 2026-11-30): GPU->CPU 2.2-3.1 s, CPU->GPU 1.4 s for the NF4 base + 4
+    # adapters, 0.01 GB left on the GPU while parked, scores after every round trip identical to before the first.
+    def to_gpu(self):
+        if self.model is None or self.on_gpu:
+            return 0.0
+        t = time.time()
+        self.model.to("cuda:0")
+        torch.cuda.synchronize()
+        self.on_gpu = True
+        return time.time() - t
+
+    def park(self):
+        if self.model is None or not self.on_gpu:
+            return 0.0
+        t = time.time()
+        self.model.to("cpu")
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        self.on_gpu = False
+        return time.time() - t
 
     def _wrap_vision(self):
         """Optional reuse of the vision tower output across the four adapters (same pixel_values object)."""

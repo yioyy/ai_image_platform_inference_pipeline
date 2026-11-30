@@ -11,8 +11,8 @@ start_lora() {
   docker --context default run -d --name $LORA_NAME -u 1000 --network host --gpus "device=0" \
     -e HOME=/tmp -e USER=lora -e LOGNAME=lora -e MPLCONFIGDIR=/tmp/mpl -e TORCHINDUCTOR_CACHE_DIR=/tmp/inductor \
     -e TRITON_CACHE_DIR=/data/tmp/lora_val/triton_cache -e HF_HUB_OFFLINE=1 -e LORA_PORT=5008 -e LORA_PRELOAD=1 \
-    -e LORA_SHARE_VISION=${LORA_SHARE_VISION:-0} \
-    -e LORA_FONT=/models/aug/g5fp/fonts/msjh.ttc -e LORA_MODEL_DIR=/models/models/Qwen3.5-9B \
+    -e LORA_SHARE_VISION=${LORA_SHARE_VISION:-0} -e LORA_PANEL_WORKERS=${LORA_PANEL_WORKERS:-1} -e LORA_PARK=${LORA_PARK:-} \
+    -e LORA_FONT=/models/aug/g5fp/fonts/msjh.ttc -e LORA_MODEL_DIR=/models/models/${LORA_MODEL:-Qwen3.5-9B} \
     -e LORA_ADAPTERS=f0=/models/runs/O5g9_ax9_exp2w_f0/adapter_ep3,f1=/models/runs/O5g9_ax9_exp2w_f1/adapter_ep3,f2=/models/runs/O5g9_ax9_exp2w_f2/adapter_ep3,f3=/models/runs/O5g9_ax9_exp2w_f3/adapter_ep3 \
     -v $D/aneurysm_lora:/app/aneurysm_lora:ro -v /data/models/aneurysm_lora:/models:ro -v /data/tmp/lora_val:/data/tmp/lora_val \
     -w /app/aneurysm_lora --entrypoint python rad_ai/aneurysm_lora:dev-20261130 server.py >/dev/null
@@ -23,12 +23,12 @@ start_lora() {
   done
   echo "[e2e] lora service up in $(( $(date +%s) - t0 )) s: $(curl -s http://127.0.0.1:5008/health)"
 }
-if [ "$VAR" = r3b ] && ! curl -s -m 2 http://127.0.0.1:5008/health | grep -q '"loaded": true'; then start_lora; fi
+if [ "$VAR" = r3b ] && [ -z "${NO_LORA_SERVICE:-}" ] && ! curl -s -m 2 http://127.0.0.1:5008/health | grep -q '"loaded": true'; then start_lora; fi
 mkdir -p "$OUT"
 docker --context default run --rm -u 1000 --network host --gpus "device=0" --entrypoint python \
   --env-file $D/test_env.list -e HOME=/tmp -e USER=lora -e LOGNAME=lora -e ANEURYSM_PIPELINE=$VAR \
   -e ANEURYSM_GATE_VESSEL_MODEL=/models_v3bn/nnUNet_results/Dataset141_VesselCV199v2BrainNorm/nnUNetTrainer__nnUNetPlans__3d_fullres \
-  -e ANEURYSM_LOC_THRESHOLDS=ICA:0.87,MCA:0.85,ACA:0.66,posterior:0.81 -e ANEURYSM_LORA_URL=http://127.0.0.1:5008 \
+  -e ANEURYSM_LOC_THRESHOLDS=ICA:0.87,MCA:0.85,ACA:0.66,posterior:0.81 -e ANEURYSM_LORA_URL=${LORA_URL:-http://127.0.0.1:5008} \
   -e NNUNET_TRT_PLAN_DIR=/opt/trt_engines \
   -v $D/app_r3b:/app:ro -v $D/code_ai_r3b:/opt/shh_aiplatform-david/brain-parcellation/code_ai:ro \
   -v $NN:/opt/shh_aiplatform-chuan/pipeline/chuan/code/nnUNet:ro \
