@@ -476,26 +476,34 @@ def aneurysm_inference(
         if _pipeline == "r3b":
             import r3b_stage
             _syn_early = r3b_stage.synthseg_early(sys.modules[__name__], process_dir, path_nnunet)
+            _r3b = r3b_stage.prepare(sys.modules[__name__], path_nnunet, _syn_early)
 
-        # ── Stage B: Vessel Segmentation ─────────────────────────────────
-        t = time.time()
-        logger.info("[B] Vessel Segmentation (GPU %d)", gpu_id)
-        predict_3d(path_img, path_brain, path_vessel_dir, vessel_model, batch_size=32)
+        if _pipeline == "r3b":
+            # ── Stage B (r3b): the gate vessel (third vessel model, new brain range) is the study's only vessel ──
+            t = time.time()
+            logger.info("[B] r3b gate vessel (GPU %d)", gpu_id)
+            r3b_stage.stage_b(sys.modules[__name__], process_dir, path_nnunet, path_vessel_dir, _r3b)
+            logger.info("[B] done (%.0fs)", time.time() - t)
+        else:
+            # ── Stage B: Vessel Segmentation ─────────────────────────────────
+            t = time.time()
+            logger.info("[B] Vessel Segmentation (GPU %d)", gpu_id)
+            predict_3d(path_img, path_brain, path_vessel_dir, vessel_model, batch_size=32)
 
-        prob_nii = nib.load(os.path.join(path_vessel_dir, "DeepAneurysm_00001.nii.gz"))
-        prob = flip_to_cnn(np.array(prob_nii.dataobj), prob_nii, qfac_both=True)
-        vessel_pred = prob > 0.1
-        vspacing = prob_nii.header.get_zooms()[:3]
-        brain_nii = nib.load(os.path.join(path_nnunet, "brain_mask.nii.gz"))
-        brain = flip_to_cnn(np.array(brain_nii.dataobj), brain_nii, qfac_both=True)
-        vessel_seed = get_vessel_seed(vessel_pred, mask=brain, spacing=vspacing)
-        vessel_mask = combine_vessel_brain(vessel_pred, seed_mask=vessel_seed, brain_mask=brain)
-        vessel_native = flip_to_native(vessel_mask, prob_nii).astype(int)
-        nib.save(nii_replace(prob_nii, vessel_native), os.path.join(path_vessel_dir, "DeepAneurysm_00001_0000.nii.gz"))
-        shutil.copy(os.path.join(path_vessel_dir, "DeepAneurysm_00001_0000.nii.gz"),
-                    os.path.join(path_nnunet, "Vessel.nii.gz"))
-        os.remove(os.path.join(path_vessel_dir, "DeepAneurysm_00001.nii.gz"))
-        logger.info("[B] done (%.0fs)", time.time() - t)
+            prob_nii = nib.load(os.path.join(path_vessel_dir, "DeepAneurysm_00001.nii.gz"))
+            prob = flip_to_cnn(np.array(prob_nii.dataobj), prob_nii, qfac_both=True)
+            vessel_pred = prob > 0.1
+            vspacing = prob_nii.header.get_zooms()[:3]
+            brain_nii = nib.load(os.path.join(path_nnunet, "brain_mask.nii.gz"))
+            brain = flip_to_cnn(np.array(brain_nii.dataobj), brain_nii, qfac_both=True)
+            vessel_seed = get_vessel_seed(vessel_pred, mask=brain, spacing=vspacing)
+            vessel_mask = combine_vessel_brain(vessel_pred, seed_mask=vessel_seed, brain_mask=brain)
+            vessel_native = flip_to_native(vessel_mask, prob_nii).astype(int)
+            nib.save(nii_replace(prob_nii, vessel_native), os.path.join(path_vessel_dir, "DeepAneurysm_00001_0000.nii.gz"))
+            shutil.copy(os.path.join(path_vessel_dir, "DeepAneurysm_00001_0000.nii.gz"),
+                        os.path.join(path_nnunet, "Vessel.nii.gz"))
+            os.remove(os.path.join(path_vessel_dir, "DeepAneurysm_00001.nii.gz"))
+            logger.info("[B] done (%.0fs)", time.time() - t)
 
         # ── Stage B2: Vessel 16-Label ──────────────────────────────────
         # In-process server 於啟動時已 warm 好 vessel16 model (常駐 GPU),
@@ -512,12 +520,12 @@ def aneurysm_inference(
         logger.info("[B2] Vessel 16-label done (%.0fs)", time.time() - t)
 
         if _pipeline == "r3b":
-            # ── Stage B' + C + C.6 (r3b): gate vessel (3rd vessel model, new brain range), aneurysm model, lower
-            # line, LoRA judge, one threshold per vessel territory. The displayed vessel / Vessel16 stay Stage B / B2.
+            # ── Stage C + C.6 (r3b): aneurysm model on the gate vessel, lower line, top-4, one threshold per
+            # vessel territory (Vessel16 of the gate vessel), LoRA judge
             t = time.time()
             logger.info("[C] r3b pipeline (GPU %d)", gpu_id)
-            r3b_stage.stage_c(sys.modules[__name__], process_dir, path_nnunet,
-                              os.path.join(process_dir, "Normalized_Image"), aneurysm_model, _syn_early)
+            r3b_stage.stage_c(sys.modules[__name__], process_dir, path_nnunet, path_vessel_dir,
+                              os.path.join(process_dir, "Normalized_Image"), aneurysm_model, _r3b)
             logger.info("[C] r3b done (%.0fs)", time.time() - t)
         else:
             # ── Stage C: Aneurysm Detection ──────────────────────────────────

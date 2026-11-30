@@ -35,7 +35,8 @@ for case in sorted(os.listdir(os.path.join(R3B, "Deep_Aneurysm"))):
     leg_c = l.get("C", 0) + l.get("C5", 0)
     row = dict(case=case, legacy_A=l.get("A"), legacy_B=l.get("B"), legacy_B2=l.get("B2"), legacy_C_C5=leg_c,
                r3b_A=r.get("A"), r3b_B=r.get("B"), r3b_B2=r.get("B2"), r3b_syn=r.get("syn_early"), r3b_C=r.get("C_r3b"),
-               extra_s=(r.get("C_r3b", 0) + r.get("syn_early", 0)) - leg_c, n_lora=n_judged, **{"g_" + k: v for k, v in g["timing"].items()},
+               extra_s=(sum(r.get(x, 0) for x in ("A", "B", "B2", "C_r3b", "syn_early"))
+                        - sum(l.get(x, 0) for x in ("A", "B", "B2")) - leg_c), n_lora=n_judged, **{"g_" + k: v for k, v in g["timing"].items()},
                **{"lora_" + k: v for k, v in lt.items()})
     rows.append(row)
 D = pd.DataFrame(rows)

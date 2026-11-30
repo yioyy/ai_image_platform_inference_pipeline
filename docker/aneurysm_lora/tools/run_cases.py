@@ -40,9 +40,10 @@ sh.setFormatter(fmt)
 root_log.addHandler(sh)
 
 t = time.time()
-specs = [(B, (0,), "checkpoint_best.pth", "plans.json", 3), (V, (0,), "checkpoint_best.pth", "plans.json", 3),
-         (A, (13,), "checkpoint_best.pth", "nnUNetPlans_5L-b900.json", 3)]
-if os.environ.get("ANEURYSM_PIPELINE") == "r3b":
+specs = [(B, (0,), "checkpoint_best.pth", "plans.json", 3), (A, (13,), "checkpoint_best.pth", "nnUNetPlans_5L-b900.json", 3)]
+if os.environ.get("ANEURYSM_PIPELINE") != "r3b":          # r3b runs the gate vessel only, never Dataset135
+    specs.append((V, (0,), "checkpoint_best.pth", "plans.json", 3))
+else:
     specs.append((os.environ["ANEURYSM_GATE_VESSEL_MODEL"], (0,), os.environ.get("ANEURYSM_GATE_VESSEL_CKPT", "checkpoint_final.pth"),
                   "plans.json", 3))
 warmup(specs)

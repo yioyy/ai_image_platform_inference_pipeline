@@ -8,9 +8,9 @@ LORA_NAME=aneurysm_lora_test
 NN=/data/docker/volumes/compose_volume_weights_nnunet/_data
 start_lora() {
   docker --context default rm -f $LORA_NAME >/dev/null 2>&1
-  docker --context default run -d --name $LORA_NAME -u 1000 --network host --gpus "device=0" \
+  docker --context default run -d --name $LORA_NAME -u 1000 --network host --shm-size=4g --gpus "device=0" \
     -e HOME=/tmp -e USER=lora -e LOGNAME=lora -e MPLCONFIGDIR=/tmp/mpl -e TORCHINDUCTOR_CACHE_DIR=/tmp/inductor \
-    -e TRITON_CACHE_DIR=/data/tmp/lora_val/triton_cache -e HF_HUB_OFFLINE=1 -e LORA_PORT=5008 -e LORA_PRELOAD=1 \
+    -e TRITON_CACHE_DIR=/data/tmp/lora_val/triton_cache -e HF_HUB_OFFLINE=1 -e LORA_PORT=5008 -e LORA_PRELOAD=1 -e MALLOC_ARENA_MAX=2 \
     -e LORA_SHARE_VISION=${LORA_SHARE_VISION:-0} -e LORA_PANEL_WORKERS=${LORA_PANEL_WORKERS:-1} -e LORA_PARK=${LORA_PARK:-} \
     -e LORA_FONT=/models/aug/g5fp/fonts/msjh.ttc -e LORA_MODEL_DIR=/models/models/${LORA_MODEL:-Qwen3.5-9B} \
     -e LORA_ADAPTERS=f0=/models/runs/O5g9_ax9_exp2w_f0/adapter_ep3,f1=/models/runs/O5g9_ax9_exp2w_f1/adapter_ep3,f2=/models/runs/O5g9_ax9_exp2w_f2/adapter_ep3,f3=/models/runs/O5g9_ax9_exp2w_f3/adapter_ep3 \

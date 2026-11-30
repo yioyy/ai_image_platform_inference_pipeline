@@ -46,8 +46,8 @@ for case in sorted(os.listdir(os.path.join(VAL, "cases"))):
     ln = LN[LN.case == case].iloc[0]
     exp_line = int(ln.syn_bottom) if int(ln.v4b3) == 1 else int(ln.ai_bottom)
     brain_p, brain_e = arr(os.path.join(nn, "brain_mask.nii.gz")), arr(os.path.join(rv, "brain.nii.gz"))
-    ves_p, ves_e = arr(os.path.join(nn, "Vessel_gate.nii.gz")), arr(os.path.join(rv, "vessel_nr.nii.gz"))
-    pr_p, pr_e = arr(os.path.join(nn, "Prob_uncut.nii.gz")).astype(np.float32), arr(os.path.join(rv, "prob_nr.nii.gz")).astype(np.float32)
+    ves_p, ves_e = arr(os.path.join(nn, "Vessel.nii.gz") if not os.path.exists(os.path.join(nn, "Vessel_gate.nii.gz")) else os.path.join(nn, "Vessel_gate.nii.gz")), arr(os.path.join(rv, "vessel_nr.nii.gz"))
+    pr_p, pr_e = arr(os.path.join(nn, "Prob_uncut.nii.gz") if os.path.exists(os.path.join(nn, "Prob_uncut.nii.gz")) else os.path.join(nn, "Prob.nii.gz")).astype(np.float32), arr(os.path.join(rv, "prob_nr.nii.gz")).astype(np.float32)
     v4e = arr(os.path.join(rv, "vessel4.nii.gz"))
     v4_bundle = v16to4(arr(os.path.join(rv, "v16.nii.gz")))
     v4_run = v16to4(arr(os.path.join(pd_, "Vessel_16.nii.gz")))
@@ -56,7 +56,7 @@ for case in sorted(os.listdir(os.path.join(VAL, "cases"))):
         trusted=(L.get("trusted"), int(ln.v4)), line=(L["line"], exp_line), line_same=L["line"] == exp_line,
         brain_vox_diff=int((brain_p > 0).__xor__(brain_e > 0).sum()), brain_dice=round(dice(brain_p, brain_e), 5),
         gate_dice=round(dice(ves_p, ves_e), 5), gate_vox=(int((ves_p > 0).sum()), int((ves_e > 0).sum())),
-        prob_maxdiff=round(float(np.abs(pr_p - pr_e).max()), 4),
+        prob_maxdiff_where_kept=round(float(np.abs(pr_p - pr_e)[pr_p > 0].max()) if (pr_p > 0).any() else 0.0, 4),
         v4_bundle_eq=round(float((v4_bundle == v4e).mean()), 6), v4_run_vs_eval_dice=round(dice(v4_run, v4e), 4),
         lora=g["lora"]["status"], n_top4=len(g["lesions"])))
     # expected reported lesions of the evaluation: top-4 by val, not LoRA-killed, val > territory threshold

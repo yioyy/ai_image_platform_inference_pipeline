@@ -1,14 +1,20 @@
-"""Stage B' + C + C.6 of ANEURYSM_PIPELINE=r3b (see gate_r3b.py for the rules). Called from inference.py, which passes
-itself as `inf` (predict_3d, filter_aneurysm, flip helpers, SynthSeg / C.5 helpers).
+"""ANEURYSM_PIPELINE=r3b stages (see gate_r3b.py for the rules). Called from inference.py, which passes itself as `inf`
+(predict_3d, filter_aneurysm, flip helpers, SynthSeg / C.5 helpers).
 
-Writes, besides the usual nnUNet/Prob.nii.gz and nnUNet/Pred.nii.gz:
-  nnUNet/Vessel_gate.nii.gz     the vessel the aneurysm model was gated by (third vessel model, new brain range)
-  nnUNet/Prob_uncut.nii.gz      Stage C probability before the lower line
-  nnUNet/LoRA/                  judge panels + lora_judge.json (from the aneurysm_lora service)
-  nnUNet/aneurysm_gate.json     lines, every top-4 lesion with territory, threshold, LoRA votes, decision, timings
+  prepare  brain mask + SynthSeg -> the two lines (brain-range bottom, aneurysm lower line)
+  stage_b  replaces Stage B: the gate vessel (third vessel model, new brain range) is THE vessel of the study; it is
+           written where Stage B writes its mask, so Stage B2 (Vessel16), Stage C's gate, Stage D and the postprocess
+           (vessel SEG, locations) all use it unchanged
+  stage_c  aneurysm model on the gate vessel, lower line, top-4, territory thresholds, LoRA judge -> Pred.nii.gz
+
+Writes, besides the usual files: nnUNet/LoRA/ (judge panels + lora_judge.json), nnUNet/aneurysm_gate.json (lines, every
+top-4 lesion with territory, threshold, LoRA votes, decision, timings); nnUNet/Prob_uncut.nii.gz only with
+ANEURYSM_KEEP_UNCUT=1.
 Env:
   ANEURYSM_GATE_VESSEL_MODEL   nnUNet result dir of the gate vessel model (Dataset141 ... 3d_fullres)
   ANEURYSM_GATE_VESSEL_CKPT    checkpoint_final.pth
+  ANEURYSM_GATE_RANGE_BASE     line (default, 2026-11-30 user decision): the brain range stops at the aneurysm lower
+                               line | min: at min(SynthSeg, brain-mask bottom), as in the 11-19 evaluation
   ANEURYSM_LOC_THRESHOLDS      ICA:0.87,MCA:0.85,ACA:0.66,posterior:0.81   (strict >)
   ANEURYSM_LORA_URL            http://127.0.0.1:5008  ('' = no LoRA)
   ANEURYSM_LORA_TIMEOUT        900
@@ -82,10 +88,8 @@ def synthseg_early(inf, process_dir, path_nnunet):
         return None
 
 
-def stage_c(inf, process_dir, path_nnunet, path_normimg, aneurysm_model, syn_native):
-    T = {}
-    t_all = time.time()
-    th = G.parse_thresholds(os.environ.get("ANEURYSM_LOC_THRESHOLDS", "ICA:0.87,MCA:0.85,ACA:0.66,posterior:0.81"))
+def prepare(inf, path_nnunet, syn_native):
+    """The two lines from the Stage A brain mask and SynthSeg (None = failed / other grid -> brain-mask bottom)."""
     brain_img = nib.load(os.path.join(path_nnunet, "brain_mask.nii.gz"))
     brain = np.asarray(brain_img.dataobj) > 0
     zooms = brain_img.header.get_zooms()[:3]
@@ -97,46 +101,62 @@ def stage_c(inf, process_dir, path_nnunet, path_normimg, aneurysm_model, syn_nat
         else:
             logger.warning("[r3b] SynthSeg grid %s differs from the brain mask %s: not used", si.shape, brain.shape)
     L = G.lines(brain, syn, brain_img.affine, zooms, inf._resolve_si_axis, inf._synthseg_bottom_trusted)
-    ax, sign = L["si_axis"], L["si_sign"]
+    rule = os.environ.get("ANEURYSM_GATE_RANGE_BASE", "line")
+    L["range_bottom"] = L["line"] if rule == "line" else L["base"]
+    L["range_rule"] = rule
+    return dict(brain_img=brain_img, brain=brain, zooms=zooms, syn=syn, syn_native=syn_native, L=L, T={})
 
-    # ── Stage B': gate vessel ─────────────────────────────────────────
+
+def stage_b(inf, process_dir, path_nnunet, path_vessel_dir, ctx):
+    """Gate vessel = the study's vessel: Vessel/DeepAneurysm_00001_0000.nii.gz and nnUNet/Vessel.nii.gz, as Stage B."""
+    T, L, brain_img, brain, zooms = ctx["T"], ctx["L"], ctx["brain_img"], ctx["brain"], ctx["zooms"]
+    ax, sign = L["si_axis"], L["si_sign"]
     t = time.time()
     raw_img = nib.load(os.path.join(process_dir, "MRA_BRAIN.nii.gz"))
     raw = np.asanyarray(raw_img.dataobj)
     if raw.shape != brain.shape:
         raise RuntimeError("MRA %s vs brain mask %s" % (raw.shape, brain.shape))
-    d_in, d_ones, d_out = (os.path.join(process_dir, n) for n in ("Image_bn", "Ones_native", "Vessel_gate"))
-    for d in (d_in, d_ones, d_out):
+    d_in, d_ones = (os.path.join(process_dir, n) for n in ("Image_bn", "Ones_native"))
+    for d in (d_in, d_ones, path_vessel_dir):
         os.makedirs(d, exist_ok=True)
     bn = nib.Nifti1Image(G.brain_normalise(raw, brain), raw_img.affine, raw_img.header)
     bn.set_data_dtype(np.float32)
     bn.header.set_slope_inter(1, 0)
     nib.save(bn, os.path.join(d_in, "DeepAneurysm_00001_0000.nii.gz"))
-    reg = G.new_range(brain, zooms, ax, sign, L["base"])
+    reg = G.new_range(brain, zooms, ax, sign, L["range_bottom"])
     # Whole volume, as the evaluation ('ones'). Predicting only the patches that touch the brain range was tried
     # (2026-11-30): no faster (the range covers most of a head scan) and 4-15 gate-vessel voxels differed in 6 of 12
     # cases (TensorRT batches made of other patches), which moved one LoRA score by up to 1.0.
     pmask = reg if os.environ.get("ANEURYSM_GATE_PREDICT_MASK", "ones") == "range" else np.ones(brain.shape, bool)
     nib.save(inf.nii_replace(brain_img, pmask.astype(np.asarray(brain_img.dataobj).dtype)),
              os.path.join(d_ones, "DeepAneurysm_00001_0000.nii.gz"))
-    T["prep_bprime"] = round(time.time() - t, 1)
+    T["prep_b"] = round(time.time() - t, 1)
     t = time.time()
-    inf.predict_3d(d_in, d_ones, d_out, os.environ["ANEURYSM_GATE_VESSEL_MODEL"],
+    inf.predict_3d(d_in, d_ones, path_vessel_dir, os.environ["ANEURYSM_GATE_VESSEL_MODEL"],
                    checkpoint=os.environ.get("ANEURYSM_GATE_VESSEL_CKPT", "checkpoint_final.pth"), batch_size=32)
-    T["predict_bprime"] = round(time.time() - t, 1)
+    T["predict_b"] = round(time.time() - t, 1)
     t = time.time()
-    pn = nib.load(os.path.join(d_out, "DeepAneurysm_00001.nii.gz"))
+    pn = nib.load(os.path.join(path_vessel_dir, "DeepAneurysm_00001.nii.gz"))
     prob = inf.flip_to_cnn(np.asanyarray(pn.dataobj).astype(np.float32) * reg, pn, qfac_both=True)
     brain_cnn = inf.flip_to_cnn(np.array(brain_img.dataobj), brain_img, qfac_both=True)
     vp = prob > 0.1
     seed = inf.get_vessel_seed(vp, mask=brain_cnn, spacing=pn.header.get_zooms()[:3])
     vm = inf.combine_vessel_brain(vp, seed_mask=seed, brain_mask=None)
     vn = inf.flip_to_native(vm, pn).astype(np.uint8)
-    nib.save(inf.nii_replace(pn, vn), os.path.join(d_out, "DeepAneurysm_00001_0000.nii.gz"))
-    shutil.copy(os.path.join(d_out, "DeepAneurysm_00001_0000.nii.gz"), os.path.join(path_nnunet, "Vessel_gate.nii.gz"))
-    os.remove(os.path.join(d_out, "DeepAneurysm_00001.nii.gz"))
-    T["post_bprime"] = round(time.time() - t, 1)
-    logger.info("[r3b] B' gate vessel %d vox (range base %s, line %s by %s)", int(vn.sum()), L["base"], L["line"], L["line_by"])
+    nib.save(inf.nii_replace(pn, vn), os.path.join(path_vessel_dir, "DeepAneurysm_00001_0000.nii.gz"))
+    shutil.copy(os.path.join(path_vessel_dir, "DeepAneurysm_00001_0000.nii.gz"), os.path.join(path_nnunet, "Vessel.nii.gz"))
+    os.remove(os.path.join(path_vessel_dir, "DeepAneurysm_00001.nii.gz"))
+    T["post_b"] = round(time.time() - t, 1)
+    logger.info("[r3b] B gate vessel %d vox (range bottom %s by rule %s; lower line %s by %s; min line %s)",
+                int(vn.sum()), L["range_bottom"], L["range_rule"], L["line"], L["line_by"], L["base"])
+
+
+def stage_c(inf, process_dir, path_nnunet, path_vessel_dir, path_normimg, aneurysm_model, ctx):
+    T, L, brain, syn, syn_native = ctx["T"], ctx["L"], ctx["brain"], ctx["syn"], ctx["syn_native"]
+    ax, sign = L["si_axis"], L["si_sign"]
+    t_all = time.time()
+    th = G.parse_thresholds(os.environ.get("ANEURYSM_LOC_THRESHOLDS", "ICA:0.87,MCA:0.85,ACA:0.66,posterior:0.81"))
+    d_out = path_vessel_dir
 
     # ── Stage C on the gate vessel, cut at the lower line ─────────────
     t = time.time()
@@ -144,20 +164,22 @@ def stage_c(inf, process_dir, path_nnunet, path_normimg, aneurysm_model, syn_nat
                    folds=(13,), checkpoint="checkpoint_best.pth", plans_json="nnUNetPlans_5L-b900.json", batch_size=112)
     T["predict_c"] = round(time.time() - t, 1)
     t = time.time()
-    shutil.copy(os.path.join(process_dir, "DeepAneurysm_00001.nii.gz"), os.path.join(path_nnunet, "Prob_uncut.nii.gz"))
-    prob_nii = nib.load(os.path.join(path_nnunet, "Prob_uncut.nii.gz"))
+    src = os.path.join(process_dir, "DeepAneurysm_00001.nii.gz")
+    if os.environ.get("ANEURYSM_KEEP_UNCUT", "0") == "1":
+        shutil.copy(src, os.path.join(path_nnunet, "Prob_uncut.nii.gz"))
+    prob_nii = nib.load(src)
     pa = np.asanyarray(prob_nii.dataobj)
     if pa.shape != brain.shape:
         raise RuntimeError("Prob %s vs brain mask %s" % (pa.shape, brain.shape))
     cut = G.cut_below(pa, ax, sign, L["line"]).astype(pa.dtype)
     nib.save(inf.nii_replace(prob_nii, cut), os.path.join(path_nnunet, "Prob.nii.gz"))
-    prob_nii = nib.load(os.path.join(path_nnunet, "Prob.nii.gz"))
-    prob_c = inf.flip_to_cnn(np.array(prob_nii.dataobj), prob_nii, qfac_both=True)
+    prob_c = inf.flip_to_cnn(cut, prob_nii, qfac_both=True)     # = what Prob.nii.gz reads back (same dtype, no scaling)
     pixdim = prob_nii.header.copy()["pixdim"]
     _, df, lab_c = inf.filter_aneurysm(prob_c, [pixdim[1], pixdim[2]], conf_th=0.1, min_diameter=2, top_k=4,
                                        obj_th=min(th.values()) - 1e-9)
     lab = inf.flip_to_native(lab_c, prob_nii).astype(np.int16)
-    # territory of each top-4 lesion (Vessel16 of the displayed vessel, as the evaluation's 4-label maps)
+    # territory: Vessel16 of the study's (gate) vessel. Against the first-version Vessel16 the evaluation used, on the
+    # 519 test cases (2026-11-30): SHH reported lesions identical, FEMH +1 FP (73 changed panels rescored).
     v4 = G.vessel4_on(nib.load(os.path.join(process_dir, "Vessel_16.nii.gz")), prob_nii)
     les = []
     for r in df.itertuples():
@@ -184,7 +206,7 @@ def stage_c(inf, process_dir, path_nnunet, path_normimg, aneurysm_model, syn_nat
         try:
             res = _post(url.rstrip("/") + "/judge", dict(
                 image=os.path.join(process_dir, "MRA_BRAIN.nii.gz"), label=cand_path,
-                vessel=os.path.join(path_nnunet, "Vessel_gate.nii.gz"), vessel16=os.path.join(process_dir, "Vessel_16.nii.gz"),
+                vessel=os.path.join(path_nnunet, "Vessel.nii.gz"), vessel16=os.path.join(process_dir, "Vessel_16.nii.gz"),
                 lesions=[dict(label=x["label"], prob_max=x["prob_max"], prob_mean=x["prob_mean"], diameter=x["diameter"])
                          for x in judged],
                 out_dir=os.path.join(path_nnunet, "LoRA")), float(os.environ.get("ANEURYSM_LORA_TIMEOUT", "900")))
@@ -230,7 +252,7 @@ def stage_c(inf, process_dir, path_nnunet, path_normimg, aneurysm_model, syn_nat
         else:
             logger.error("[r3b] LoRA unavailable and C.5 v4 could not run (%s): lesions above their thresholds kept unfiltered",
                          (fallback or {}).get("reason", "no usable SynthSeg"))
-    T["total"] = round(time.time() - t_all, 1)
+    T["total_c"] = round(time.time() - t_all, 1)
     rec = dict(pipeline="r3b", lines=L, thresholds=th, lesions=les, lora=lora, fallback_v4=fallback, timing=T)
     with open(os.path.join(path_nnunet, "aneurysm_gate.json"), "w", encoding="utf-8") as fo:
         json.dump(rec, fo, ensure_ascii=False, indent=1, default=str)

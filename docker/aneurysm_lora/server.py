@@ -25,6 +25,8 @@ import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import numpy as np
+
 import judge as J
 import panel as PN
 
@@ -64,6 +66,18 @@ def pool():
     return _pool[0]
 
 
+def shm_room(image):
+    """Room in /dev/shm for the image as float32 (+25 %). Writing past a too small /dev/shm (Docker's default is
+    64 MB) kills the process with SIGBUS instead of raising, so it is checked before (2026-11-30, david)."""
+    import shutil as _sh
+    import nibabel as _nib
+    try:
+        need = 4 * int(np.prod(_nib.load(image).shape[:3])) * 1.25
+        return _sh.disk_usage("/dev/shm").free >= need
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def judge_case(req):
     t0 = time.time()
     with JUDGE.lock:
@@ -73,20 +87,35 @@ def judge_case(req):
         os.makedirs(req["out_dir"], exist_ok=True)
         out, t_draw, t_score = [], 0.0, 0.0
         les = list(req["lesions"])
-        if WORKERS > 1 and len(les) > 1:
+        parallel = WORKERS > 1 and len(les) > 1
+        if parallel and not shm_room(req["image"]):
+            log.warning("/dev/shm too small for the image: panels drawn in this process (run the container with "
+                        "--shm-size 4g)")
+            parallel = False
+        if parallel:
             # panels in parallel; each is scored as soon as it is drawn (scoring needs the GPU, drawing the CPU)
+            # The case is read once here (image, label map, vessel, Vessel16) and the title numbers computed here; the
+            # workers draw from the image in shared memory.
             from concurrent.futures import as_completed
-            futs = {}
+            from multiprocessing import shared_memory
+            import numpy as np
+            case = PN.Case(req["image"], req["label"], req["vessel"], req.get("vessel16"))
+            t2 = time.time()
+            futs, shm = {}, None
             try:
+                shm = shared_memory.SharedMemory(create=True, size=max(1, case.img.nbytes))
+                np.ndarray(case.img.shape, dtype=case.img.dtype, buffer=shm.buf)[...] = case.img
                 for x in les:                   # building and submitting the jobs is inside the guarded block too
                     k = int(x["label"])
-                    job = dict(image=req["image"], label_map=req["label"], vessel=req["vessel"], vessel16=req.get("vessel16"),
-                               label=k, prob_max=x["prob_max"], prob_mean=x["prob_mean"], diameter=x["diameter"],
+                    title = case.title(k, x["prob_max"], x["prob_mean"], x["diameter"])
+                    job = dict(shm=shm.name, shape=list(case.img.shape), dtype=str(case.img.dtype),
+                               idx=np.argwhere(case.cand == k).astype(np.int32), label=k, title=title,
+                               sp=[float(v) for v in case.sp], vmin=case.vmin, vmax=case.vmax,
                                png=os.path.join(req["out_dir"], "lesion_%d.png" % k), font=FONT)
-                    futs[pool().submit(PN.draw_job, job)] = job
+                    futs[pool().submit(PN.draw_shared, job)] = job
                 for f in as_completed(futs):
                     job = futs[f]
-                    k, title = f.result()
+                    k, title = f.result(), job["title"]
                     s = time.time()
                     scores = JUDGE.score_png(job["png"])
                     t_score += time.time() - s
@@ -108,9 +137,12 @@ def judge_case(req):
                         pass
                     _pool[0] = None
                 raise
+            finally:
+                if shm is not None:             # every worker is done with it (all futures finished or drained)
+                    shm.close()
+                    shm.unlink()
             out.sort(key=lambda d: d["label"])
-            t2 = t1
-            t_draw = time.time() - t1 - t_score
+            t_draw = time.time() - t2 - t_score
         else:
             case = PN.Case(req["image"], req["label"], req["vessel"], req.get("vessel16"))
             t2 = time.time()
@@ -127,6 +159,7 @@ def judge_case(req):
                 v, kill = J.Judge.votes(scores)
                 out.append(dict(label=k, scores=scores, votes=int(v), kill=bool(kill), png=png, title=title))
         _last[0] = time.time()
+    J.release_cpu_memory()              # the case arrays of this request are gone: give their heap back
     res = dict(ok=True, lesions=out, thr=J.THR, vote=J.VOTE,
                timing=dict(load=round(load, 2), unpark=round(unpark, 2), case=round(t2 - t1, 2), panels=round(t_draw, 2),
                            score=round(t_score, 2), total=round(time.time() - t0, 2)))

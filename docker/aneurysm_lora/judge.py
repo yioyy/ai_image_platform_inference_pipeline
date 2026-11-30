@@ -28,6 +28,20 @@ VOTE = 3
 FOLDS = ("f0", "f1", "f2", "f3")
 
 
+def release_cpu_memory():
+    """Give freed heap back to the OS. Each park copies 8.5 GB to the CPU, from whichever thread runs it (a new one
+    per request); glibc keeps what is freed in that thread's arena, and the service grew 4.25 GB per case until the
+    OOM killer stopped it (david, 2026-11-30). malloc_trim(0) returns the free memory of every arena; the image also
+    sets MALLOC_ARENA_MAX=2."""
+    import gc
+    gc.collect()
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:  # noqa: BLE001  (not glibc: nothing to do)
+        pass
+
+
 def load_base(model_dir):
     """= zs_run.load(model_dir, '4bit'): every linear layer NF4 (vision too), bf16 compute, double quant."""
     import transformers
@@ -102,6 +116,7 @@ class Judge:
         except BaseException:
             self.unload()
             raise
+        release_cpu_memory()
         return time.time() - t
 
     def to_gpu(self):

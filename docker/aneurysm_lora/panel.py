@@ -82,14 +82,6 @@ def dilate2(m):
     return out
 
 
-def draw_job(job):
-    """One panel in a worker process: load the case, title numbers, draw. Returns (label, title)."""
-    c = Case(job["image"], job["label_map"], job["vessel"], job.get("vessel16"))
-    t = c.title(job["label"], job["prob_max"], job["prob_mean"], job["diameter"])
-    c.draw(job["label"], t, job["png"], job["font"])
-    return job["label"], t
-
-
 class Case:
     """One study on the canonical image grid: image, candidate label map, vessel mask (the mask the probability was
     multiplied by), Vessel16 (title: nearby vessel)."""
@@ -131,21 +123,42 @@ class Case:
 
     def draw(self, k, title, png, font):
         """ax9 panel of candidate k -> png (1200x900 RGB), as render_ax9_519.one_case + aug_render2.render_ax9 + save."""
-        m = self.cand == k
-        idx = np.argwhere(m)
-        c0 = idx.mean(0)
-        cc = idx * self.sp
-        ev = np.sort(np.linalg.eigvalsh(np.cov((cc - cc.mean(0)).T)))[::-1] if len(idx) >= 3 else [0]
-        half_mm = float(np.clip(0.8 * max(4 * np.sqrt(max(ev[0], 0)), 5.0) + 10, 15, 35))
-        hv = np.ceil(half_mm / self.sp).astype(int)
-        tmp = str(png) + ".fig.png"
-        render_ax9(self.img, self.cand, self.ves, self.sp, title, k, tmp,
-                   dict(c=c0, cs=c0, hv=hv, vmin=self.vmin, vmax=self.vmax), font)
-        from PIL import Image
-        part = str(png) + ".part.png"
-        Image.open(tmp).convert("RGB").resize((1200, 900), Image.LANCZOS).save(part)
-        os.replace(part, str(png))
-        os.unlink(tmp)
+        draw_panel(self.img, self.cand, self.sp, k, title, png, font, self.vmin, self.vmax)
+
+
+def draw_panel(img, cand, sp, k, title, png, font, vmin, vmax):
+    """The drawing of Case.draw, for the main process and for the shared-memory workers alike."""
+    m = cand == k
+    idx = np.argwhere(m)
+    c0 = idx.mean(0)
+    cc = idx * sp
+    ev = np.sort(np.linalg.eigvalsh(np.cov((cc - cc.mean(0)).T)))[::-1] if len(idx) >= 3 else [0]
+    half_mm = float(np.clip(0.8 * max(4 * np.sqrt(max(ev[0], 0)), 5.0) + 10, 15, 35))
+    hv = np.ceil(half_mm / sp).astype(int)
+    tmp = str(png) + ".fig.png"
+    render_ax9(img, cand, None, sp, title, k, tmp, dict(c=c0, cs=c0, hv=hv, vmin=vmin, vmax=vmax), font)
+    from PIL import Image
+    part = str(png) + ".part.png"
+    Image.open(tmp).convert("RGB").resize((1200, 900), Image.LANCZOS).save(part)
+    os.replace(part, str(png))
+    os.unlink(tmp)
+
+
+def draw_shared(job):
+    """Worker: the image comes from shared memory (read once by the main process), the candidate as voxel indices;
+    title, window and spacing were computed in the main process. Returns the label."""
+    from multiprocessing import shared_memory
+    shm = shared_memory.SharedMemory(name=job["shm"])
+    try:
+        img = np.ndarray(tuple(job["shape"]), dtype=np.dtype(job["dtype"]), buffer=shm.buf)
+        cand = np.zeros(img.shape, np.int16)
+        cand[tuple(job["idx"].T)] = job["label"]
+        draw_panel(img, cand, np.asarray(job["sp"], float), job["label"], job["title"], job["png"], job["font"],
+                   job["vmin"], job["vmax"])
+        del img
+    finally:
+        shm.close()
+    return job["label"]
 
 
 def render_ax9(img, cand, ves, sp, r, k, code_out, P, font):
