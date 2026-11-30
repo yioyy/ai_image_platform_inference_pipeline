@@ -469,6 +469,14 @@ def aneurysm_inference(
         os.remove(os.path.join(path_brain, "DeepAneurysm_00001.nii.gz"))
         logger.info("[A] done (%.0fs)", time.time() - t)
 
+        # ANEURYSM_PIPELINE=r3b (2026-11-19 decision, r3b_stage.py): SynthSeg is needed before the gate vessel (its
+        # bottom bounds the new brain range); bp_worker pre-runs it outside the GPU lock, so this is a cache hit.
+        _pipeline = os.environ.get("ANEURYSM_PIPELINE", "legacy")
+        _syn_early = None
+        if _pipeline == "r3b":
+            import r3b_stage
+            _syn_early = r3b_stage.synthseg_early(sys.modules[__name__], process_dir, path_nnunet)
+
         # ── Stage B: Vessel Segmentation ─────────────────────────────────
         t = time.time()
         logger.info("[B] Vessel Segmentation (GPU %d)", gpu_id)
@@ -503,69 +511,78 @@ def aneurysm_inference(
         gc.collect()
         logger.info("[B2] Vessel 16-label done (%.0fs)", time.time() - t)
 
-        # ── Stage C: Aneurysm Detection ──────────────────────────────────
-        t = time.time()
-        logger.info("[C] Aneurysm Detection (GPU %d)", gpu_id)
-        path_normimg = os.path.join(process_dir, "Normalized_Image")
-        predict_3d(path_normimg, path_vessel_dir, process_dir, aneurysm_model,
-                   folds=(13,), checkpoint="checkpoint_best.pth",
-                   plans_json="nnUNetPlans_5L-b900.json", batch_size=112)
+        if _pipeline == "r3b":
+            # ── Stage B' + C + C.6 (r3b): gate vessel (3rd vessel model, new brain range), aneurysm model, lower
+            # line, LoRA judge, one threshold per vessel territory. The displayed vessel / Vessel16 stay Stage B / B2.
+            t = time.time()
+            logger.info("[C] r3b pipeline (GPU %d)", gpu_id)
+            r3b_stage.stage_c(sys.modules[__name__], process_dir, path_nnunet,
+                              os.path.join(process_dir, "Normalized_Image"), aneurysm_model, _syn_early)
+            logger.info("[C] r3b done (%.0fs)", time.time() - t)
+        else:
+            # ── Stage C: Aneurysm Detection ──────────────────────────────────
+            t = time.time()
+            logger.info("[C] Aneurysm Detection (GPU %d)", gpu_id)
+            path_normimg = os.path.join(process_dir, "Normalized_Image")
+            predict_3d(path_normimg, path_vessel_dir, process_dir, aneurysm_model,
+                       folds=(13,), checkpoint="checkpoint_best.pth",
+                       plans_json="nnUNetPlans_5L-b900.json", batch_size=112)
 
-        shutil.copy(os.path.join(process_dir, "DeepAneurysm_00001.nii.gz"),
-                    os.path.join(path_nnunet, "Prob.nii.gz"))
-        prob_nii = nib.load(os.path.join(path_nnunet, "Prob.nii.gz"))
-        prob = flip_to_cnn(np.array(prob_nii.dataobj), prob_nii, qfac_both=True)
-        pixdim = prob_nii.header.copy()["pixdim"]
-        _, _, pred_label = filter_aneurysm(prob, [pixdim[1], pixdim[2]], conf_th=0.1, min_diameter=2, top_k=4, obj_th=0.73)
-        pred_label = flip_to_native(pred_label, prob_nii).astype(int)
-        nib.save(nii_replace(prob_nii, pred_label), os.path.join(path_nnunet, "Pred.nii.gz"))
-        logger.info("[C] done (%.0fs)", time.time() - t)
+            shutil.copy(os.path.join(process_dir, "DeepAneurysm_00001.nii.gz"),
+                        os.path.join(path_nnunet, "Prob.nii.gz"))
+            prob_nii = nib.load(os.path.join(path_nnunet, "Prob.nii.gz"))
+            prob = flip_to_cnn(np.array(prob_nii.dataobj), prob_nii, qfac_both=True)
+            pixdim = prob_nii.header.copy()["pixdim"]
+            _, _, pred_label = filter_aneurysm(prob, [pixdim[1], pixdim[2]], conf_th=0.1, min_diameter=2, top_k=4, obj_th=0.73)
+            pred_label = flip_to_native(pred_label, prob_nii).astype(int)
+            nib.save(nii_replace(prob_nii, pred_label), os.path.join(path_nnunet, "Pred.nii.gz"))
+            logger.info("[C] done (%.0fs)", time.time() - t)
 
-        # --- Stage C.5: SynthSeg + neck filter ---
-        # Cross-institution TOF cases (e.g. 台大 wide-FOV) with cervical
-        # extension confuse the aneurysm model outside training distribution.
-        # Filter at SynthSeg's bottom when it is trusted, else at the lower of
-        # the SynthSeg and Stage A brain-mask bottoms.
-        if os.environ.get("ANEURYSM_SYNTHSEG_ENABLED", "1") == "1":
-            t_syn = time.time()
-            _syn_url = os.environ.get("SYNTHSEG_URL", "http://127.0.0.1:5005")
-            _z_margin = int(os.environ.get("ANEURYSM_BRAIN_Z_MARGIN", "5"))
-            _mask_margin = int(os.environ.get("ANEURYSM_BRAIN_MASK_Z_MARGIN", "6"))
-            _neck_rule = os.environ.get("ANEURYSM_NECK_RULE", "trusted")
-            try:
-                _paths = _call_synthseg(process_dir,
-                                        os.path.basename(process_dir),
-                                        _syn_url)
-                _native = _paths.get("synthseg33_native")
-                if _native:
-                    _dst = os.path.join(path_nnunet, "SynthSEG.nii.gz")
-                    if not os.path.exists(_dst):
-                        shutil.copy(_native, _dst)
-                    _stat = _apply_neck_filter(process_dir, _native, _z_margin,
-                                               os.path.join(path_nnunet, "brain_mask.nii.gz"),
-                                               _mask_margin, rule=_neck_rule)
-                    logger.info(
-                        "[C.5] synthseg+neck-filter done (%.0fs) si_axis=%s dir=%s synthseg_edge=%s brain_mask_edge=%s synthseg_trusted=%s bottom_bs_cb=%s/%smL/%s cerebellum_mm=%s cut_by=%s cutoff=%s dropped=%s kept=%s renumbered=%s reason=%s",
-                        time.time() - t_syn,
-                        _stat.get("si_axis"),
-                        _stat.get("direction"),
-                        _stat.get("synthseg_edge"),
-                        _stat.get("brain_mask_edge"),
-                        _stat.get("synthseg_trusted"),
-                        _stat.get("bottom_brainstem_cerebellum"),
-                        _stat.get("bottom_brainstem_cerebellum_ml"),
-                        _stat.get("bottom_brainstem_cerebellum_slices"),
-                        _stat.get("cerebellum_above_bottom_mm"),
-                        _stat.get("cut_by"),
-                        _stat.get("cutoff"),
-                        _stat.get("dropped"),
-                        _stat.get("kept"),
-                        _stat.get("renumbered"),
-                        _stat.get("reason"))
-                else:
-                    logger.warning("[C.5] synthseg returned no native output; skip filter")
-            except Exception as _exc:
-                logger.warning("[C.5] synthseg/neck-filter failed (non-fatal, keep original Pred): %s", _exc)
+            # --- Stage C.5: SynthSeg + neck filter ---
+            # Cross-institution TOF cases (e.g. 台大 wide-FOV) with cervical
+            # extension confuse the aneurysm model outside training distribution.
+            # Filter at SynthSeg's bottom when it is trusted, else at the lower of
+            # the SynthSeg and Stage A brain-mask bottoms.
+            if os.environ.get("ANEURYSM_SYNTHSEG_ENABLED", "1") == "1":
+                t_syn = time.time()
+                _syn_url = os.environ.get("SYNTHSEG_URL", "http://127.0.0.1:5005")
+                _z_margin = int(os.environ.get("ANEURYSM_BRAIN_Z_MARGIN", "5"))
+                _mask_margin = int(os.environ.get("ANEURYSM_BRAIN_MASK_Z_MARGIN", "6"))
+                _neck_rule = os.environ.get("ANEURYSM_NECK_RULE", "trusted")
+                try:
+                    _paths = _call_synthseg(process_dir,
+                                            os.path.basename(process_dir),
+                                            _syn_url)
+                    _native = _paths.get("synthseg33_native")
+                    if _native:
+                        _dst = os.path.join(path_nnunet, "SynthSEG.nii.gz")
+                        if not os.path.exists(_dst):
+                            shutil.copy(_native, _dst)
+                        _stat = _apply_neck_filter(process_dir, _native, _z_margin,
+                                                   os.path.join(path_nnunet, "brain_mask.nii.gz"),
+                                                   _mask_margin, rule=_neck_rule)
+                        logger.info(
+                            "[C.5] synthseg+neck-filter done (%.0fs) si_axis=%s dir=%s synthseg_edge=%s brain_mask_edge=%s synthseg_trusted=%s bottom_bs_cb=%s/%smL/%s cerebellum_mm=%s cut_by=%s cutoff=%s dropped=%s kept=%s renumbered=%s reason=%s",
+                            time.time() - t_syn,
+                            _stat.get("si_axis"),
+                            _stat.get("direction"),
+                            _stat.get("synthseg_edge"),
+                            _stat.get("brain_mask_edge"),
+                            _stat.get("synthseg_trusted"),
+                            _stat.get("bottom_brainstem_cerebellum"),
+                            _stat.get("bottom_brainstem_cerebellum_ml"),
+                            _stat.get("bottom_brainstem_cerebellum_slices"),
+                            _stat.get("cerebellum_above_bottom_mm"),
+                            _stat.get("cut_by"),
+                            _stat.get("cutoff"),
+                            _stat.get("dropped"),
+                            _stat.get("kept"),
+                            _stat.get("renumbered"),
+                            _stat.get("reason"))
+                    else:
+                        logger.warning("[C.5] synthseg returned no native output; skip filter")
+                except Exception as _exc:
+                    logger.warning("[C.5] synthseg/neck-filter failed (non-fatal, keep original Pred): %s", _exc)
 
         elapsed_nnunet = time.time() - t_total
 
