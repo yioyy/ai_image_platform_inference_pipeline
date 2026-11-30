@@ -15,16 +15,32 @@ import shutil
 import sys
 import time
 
-assert not os.environ.get("AI_APP_INFERENCE_COMPLETE"), "AI_APP_INFERENCE_COMPLETE must be unset in this test"
-assert os.environ.get("RADX_UPLOAD_DIR"), "RADX_UPLOAD_DIR must point into the scratch folder"
+cases = json.load(open(sys.argv[1]))
+root = os.path.realpath(sys.argv[2])
+# Hard stops, not asserts (python -O drops those): nothing of this test may reach the platform.
+if os.environ.get("AI_APP_INFERENCE_COMPLETE") or os.environ.get("UPLOAD_DATA_JSON_URL"):
+    sys.exit("platform URLs must be unset in this test")
+_up = os.path.realpath(os.environ.get("RADX_UPLOAD_DIR", "/nonexistent"))
+if not _up.startswith(root + os.sep):
+    sys.exit("RADX_UPLOAD_DIR must be inside OUT_ROOT (%s), got %s" % (root, _up))
+if root.startswith("/home/david/ai-inference-result") or root.startswith("/home/david/ai-hot") or \
+        root.startswith("/home/david/pipeline"):
+    sys.exit("OUT_ROOT must not be a live pipeline folder: %s" % root)
 sys.path.insert(0, "/app")
 import inference as I  # noqa: E402
 import preprocess as PRE  # noqa: E402
 import postprocess as POST  # noqa: E402
 from code_ai.inference.nnunet_predict import warmup  # noqa: E402
 
-cases = json.load(open(sys.argv[1]))
-root = sys.argv[2]
+
+def _no_notify(*a, **k):
+    logging.getLogger("full_path").info("platform notify suppressed (%s)", a[1] if len(a) > 1 else "")
+
+
+# postprocess calls the completion notifier at the end of every run, so these record instead of raising.
+# preprocess imports _notify_platform_failed from postprocess at call time, so patching the module covers both
+POST._notify_platform_complete = _no_notify
+POST._notify_platform_failed = _no_notify
 os.makedirs(root, exist_ok=True)
 NN = "/opt/shh_aiplatform-chuan/pipeline/chuan/code/nnUNet/nnUNet_results"
 B = NN + "/Dataset134_DeepMRABrain/nnUNetTrainer__nnUNetPlans__3d_fullres"

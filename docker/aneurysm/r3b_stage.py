@@ -165,8 +165,12 @@ def stage_c(inf, process_dir, path_nnunet, path_vessel_dir, path_normimg, aneury
     T["predict_c"] = round(time.time() - t, 1)
     t = time.time()
     src = os.path.join(process_dir, "DeepAneurysm_00001.nii.gz")
+    uncut = os.path.join(path_nnunet, "Prob_uncut.nii.gz")
     if os.environ.get("ANEURYSM_KEEP_UNCUT", "0") == "1":
-        shutil.copy(src, os.path.join(path_nnunet, "Prob_uncut.nii.gz"))
+        shutil.copy(src, uncut)
+    elif os.path.exists(uncut):
+        # an earlier run's: preprocess clears the folder, but a phase-only inference rerun does not
+        os.remove(uncut)
     prob_nii = nib.load(src)
     pa = np.asanyarray(prob_nii.dataobj)
     if pa.shape != brain.shape:
