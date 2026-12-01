@@ -127,20 +127,35 @@ def _get_vessel16_serve():
         return OnnxModelWrapper()
 
 
+def _cnn_to_native(arr_cnn, native_img):
+    """An array as load_volume returns it (native_img's closest canonical RAS orientation, then x and y reversed)
+    back in native_img's own voxel order, to be saved with native_img's affine and header.
+
+    Before 2026-12-01 such arrays were saved as arr[::-1, ::-1, :] with the native affine: right only for RAS input.
+    On LPS input the saved image and vessel masks were mirrored left-right and front-back (the aneurysm model saw the
+    image mirrored against its vessel mask); on a permuted axis order (LSP) they did not even have the right shape.
+    On RAS input this is exactly arr[::-1, ::-1, :], as before.
+    """
+    from nibabel.orientations import apply_orientation, axcodes2ornt, io_orientation, ornt_transform
+    ras = np.asarray(arr_cnn)[::-1, ::-1, :]
+    return apply_orientation(ras, ornt_transform(axcodes2ornt("RAS"), io_orientation(native_img.affine)))
+
+
 def _save_nii_brain(path_process: str, image_arr, out_dir: str):
     """Prepare nnUNet input for brain detection: Image + Ones mask."""
     for d in ["Image", "Ones"]:
         os.makedirs(os.path.join(out_dir, d), exist_ok=True)
 
+    # The Image is the native file itself, so the Ones mask takes its native grid (shape, affine, header); it took
+    # the canonical shape before, which differs on a permuted axis order.
     img = nib.load(os.path.join(path_process, "MRA_BRAIN.nii.gz"))
-    img = nib.as_closest_canonical(img)
     aff, hdr = img.affine, img.header
 
     img_dest = os.path.join(out_dir, "Image", "DeepAneurysm_00001_0000.nii.gz")
     if not os.path.isfile(img_dest):
         shutil.copy(os.path.join(path_process, "MRA_BRAIN.nii.gz"), img_dest)
 
-    ones = np.ones_like(image_arr, dtype=np.int16)[::-1, ::-1, :]
+    ones = np.ones(tuple(img.shape[:3]), dtype=np.int16)
     nib.save(nib.nifti1.Nifti1Image(ones, affine=aff, header=hdr),
              os.path.join(out_dir, "Ones", "DeepAneurysm_00001_0000.nii.gz"))
 
@@ -152,22 +167,23 @@ def _save_nii_vessel(path_process: str, image_arr, vessel_mask, vessel_16labels,
 
     img = nib.load(os.path.join(path_process, "MRA_BRAIN.nii.gz"))
     aff, hdr = img.affine, img.header
-    original_size = tuple(img.header.get_data_shape())
-    img = nib.as_closest_canonical(img)
+    # The arrays come from load_volume: canonical (RAS) shape, not the native file's (they differ on a permuted
+    # axis order). They go back to the native voxel order before they are saved with the native affine and header.
+    cnn_size = tuple(nib.as_closest_canonical(img).shape[:3])
 
-    if image_arr.shape != original_size:
-        image_arr = resize_volume(image_arr, target_size=original_size, dtype="uint8")
-    if vessel_mask.shape != original_size:
-        vessel_mask = resize_volume(vessel_mask, target_size=original_size, dtype="uint8")
-    if vessel_16labels.shape != original_size:
-        vessel_16labels = resize_volume(vessel_16labels, target_size=original_size, dtype="uint8")
+    if image_arr.shape != cnn_size:
+        image_arr = resize_volume(image_arr, target_size=cnn_size, dtype="uint8")
+    if vessel_mask.shape != cnn_size:
+        vessel_mask = resize_volume(vessel_mask, target_size=cnn_size, dtype="uint8")
+    if vessel_16labels.shape != cnn_size:
+        vessel_16labels = resize_volume(vessel_16labels, target_size=cnn_size, dtype="uint8")
 
     image_arr = custom_normalize_1(image_arr)
-    nib.save(nib.nifti1.Nifti1Image(image_arr[::-1, ::-1, :], affine=aff, header=hdr),
+    nib.save(nib.nifti1.Nifti1Image(_cnn_to_native(image_arr, img), affine=aff, header=hdr),
              os.path.join(out_dir, "Normalized_Image", "DeepAneurysm_00001_0000.nii.gz"))
-    nib.save(nib.nifti1.Nifti1Image(vessel_mask[::-1, ::-1, :].astype("uint8"), affine=aff, header=hdr),
+    nib.save(nib.nifti1.Nifti1Image(_cnn_to_native(vessel_mask, img).astype("uint8"), affine=aff, header=hdr),
              os.path.join(out_dir, "Vessel.nii.gz"))
-    nib.save(nib.nifti1.Nifti1Image(vessel_16labels[::-1, ::-1, :].astype("uint8"), affine=aff, header=hdr),
+    nib.save(nib.nifti1.Nifti1Image(_cnn_to_native(vessel_16labels, img).astype("uint8"), affine=aff, header=hdr),
              os.path.join(out_dir, "Vessel_16.nii.gz"))
 
 

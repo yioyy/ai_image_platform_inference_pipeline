@@ -65,6 +65,45 @@ def _study_uid_from_dicom_dir(dicom_dir: str) -> str:
     return ""
 
 
+def _place_mra_ras(mra_path: str, dests) -> str:
+    """Put the MRA at every path in dests in RAS voxel order; return its original axis codes.
+
+    The models were trained on RAS-ordered volumes and the pipeline after preprocess was developed and validated on
+    RAS input (david 2026-12: 454 of 455 MRA). A RAS input is copied byte for byte, as before. Any other order (LPS,
+    LSP, RIA ...) is reoriented exactly -- axis order and flips only, no resampling, the same world geometry, so the
+    DICOM-SEG and MIP mapping is unchanged -- and the stored values stay as they were (a scaled input keeps its
+    scaled values as float64: exactly what reading the RAS equivalent gives; float32 could move a value across an
+    int16 rounding boundary). Fed as it was, a non-RAS volume reached the models mirrored or permuted.
+    """
+    import nibabel as nib
+    import numpy as np
+
+    img = nib.load(mra_path)
+    codes = "".join(nib.aff2axcodes(img.affine))
+    if codes == "RAS":
+        for d in dests:
+            shutil.copy(mra_path, d)
+        return codes
+    can = nib.as_closest_canonical(img)
+    # nibabel moves scl_slope / scl_inter into the data proxy on load (the header then reads None): ask the proxy.
+    slope = float(getattr(img.dataobj, "slope", 1.0))
+    inter = float(getattr(img.dataobj, "inter", 0.0))
+    scaled = not (slope == 1.0 and inter == 0.0)
+    if scaled:
+        hdr = can.header.copy()
+        hdr.set_data_dtype(np.float64)
+        hdr.set_slope_inter(1, 0)
+        out = nib.Nifti1Image(can.get_fdata(dtype=np.float64), can.affine, hdr)
+    else:
+        out = nib.Nifti1Image(np.asanyarray(can.dataobj), can.affine, can.header)
+    nib.save(out, dests[0])
+    for d in dests[1:]:
+        shutil.copy(dests[0], d)
+    logger.warning("[preprocess] MRA_BRAIN is %s, not RAS: reoriented to RAS for the models "
+                   "(axis order and flips only, no resampling)", codes)
+    return codes
+
+
 def aneurysm_preprocess(
     study_id: str,
     mra_path: str,
@@ -125,10 +164,10 @@ def aneurysm_preprocess(
             os.makedirs(d, exist_ok=True)
             os.chmod(d, 0o775)  # group-writable — worker (gid=1001) needs access
 
-        # --- Copy MRA_BRAIN ---
-        shutil.copy(mra_path, os.path.join(process_dir, "MRA_BRAIN.nii.gz"))
-        shutil.copy(mra_path, os.path.join(path_nnunet, "MRA_BRAIN.nii.gz"))
-        shutil.copy(mra_path, os.path.join(path_nii, "MRA_BRAIN.nii.gz"))
+        # --- Copy MRA_BRAIN, in RAS voxel order (see _place_mra_ras) ---
+        _place_mra_ras(mra_path, [os.path.join(process_dir, "MRA_BRAIN.nii.gz"),
+                                  os.path.join(path_nnunet, "MRA_BRAIN.nii.gz"),
+                                  os.path.join(path_nii, "MRA_BRAIN.nii.gz")])
 
         # --- Copy DICOM（永遠重新複製 — retrigger 時 rename_dicom 可能已更新）---
         path_dcm_mra = os.path.join(path_dcm, "MRA_BRAIN")
