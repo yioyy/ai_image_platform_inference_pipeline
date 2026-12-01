@@ -114,8 +114,11 @@ def _study_uid_from_mra(path_dcm: str) -> str:
     return ""
 
 
-def _notify_platform_complete(rdx_json_path: str, model_name: str, platform_run_id: str = "") -> None:
+def _notify_platform_complete(rdx_json_path: str, model_name: str, platform_run_id: str = ""):
     """POST inference completion to RAD backend (AI_APP_INFERENCE_COMPLETE).
+
+    Returns True when the platform accepted it, False when it was not sent, rejected or failed, None when no
+    callback URL is configured (nothing to confirm).
 
     Mirrors inline pipeline_*_tensorflow.py upload_inference_complete so the
     platform flips the case from "running" to "done". Best-effort: failure is
@@ -125,7 +128,7 @@ def _notify_platform_complete(rdx_json_path: str, model_name: str, platform_run_
     url = os.environ.get("AI_APP_INFERENCE_COMPLETE")
     if not url:
         logger.warning("AI_APP_INFERENCE_COMPLETE not set — skip platform notify")
-        return
+        return None
     study_uid = ""
     try:
         with open(rdx_json_path) as f:
@@ -134,7 +137,7 @@ def _notify_platform_complete(rdx_json_path: str, model_name: str, platform_run_
         inference_id = str(data.get("inference_id") or "")
         if not (study_uid and inference_id):
             logger.warning("notify: missing study_uid or inference_id in %s", rdx_json_path)
-            return
+            return False
         import requests
         # Backend schema InferenceSuccessRequest requires the literal `result: "success"`
         # field — without it the POST returns HTTP 400 and the case stays "running".
@@ -145,6 +148,7 @@ def _notify_platform_complete(rdx_json_path: str, model_name: str, platform_run_
         )
         if r.ok:
             logger.info("[notify] %s -> %s (%d)", model_name, url, r.status_code)
+            return True
         else:
             # A rejected completion is not a completion. Logging it at INFO, as
             # this did, made a 400 read exactly like a 200 while the platform
@@ -162,11 +166,13 @@ def _notify_platform_complete(rdx_json_path: str, model_name: str, platform_run_
                                     "completion POST failed: %s" % exc, platform_run_id)
         except Exception:
             logger.error("[notify] %s could not report the failure either", model_name)
+    return False
 
 # Vessel 16-label → (location, sub_location) mapping, kept equal to util_aneurysm.py decode_location().
 # ICA and MCA, sub-locations included (Pcom is ICA 'p'), carry the side the way CMB writes it:
 # "left ICA", "right MCA" (2026-10-15). Which label is which side, measured on 40 cases by the
 # label's centroid in RAS: 1 ICA, 2 MCA, 8 Pcom on the left; 3, 4, 9 on the right.
+
 def _decode_vessel_location(val):
     if val == 1:        return 'left ICA', ''
     elif val == 3:      return 'right ICA', ''
@@ -393,6 +399,7 @@ def aneurysm_postprocess(
                     shutil.copy(src, os.path.join(aneurysm_infer_dir, f"{seg_series_uid}_{label}.dcm"))
 
         # Vessel model — Vessel JSON + single DICOM-SEG (MRA_BRAIN_Vessel_A1.dcm)
+        vessel_inference_id = vessel_infer_dir = None
         if os.path.isfile(vessel_json_file):
             with open(vessel_json_file, "r", encoding="utf-8") as f:
                 vessel_data = _json.load(f)
@@ -426,6 +433,16 @@ def aneurysm_postprocess(
                     "the platform shows a finding with no mask",
                     vessel_seg_uid, vessel_label,
                 )
+
+            # The study's vessel mask and its 16 territories as NIfTI, beside the vessel prediction.json
+            # (2026-12-01). Neither name is Pred_* or SynthSEG_*, the only NIfTI names the platform collects,
+            # so it leaves them alone (a second Pred_* in one folder would fail the whole import).
+            for _src, _name in ((os.path.join(process_dir, "Vessel.nii.gz"), "Vessel.nii.gz"),
+                                (os.path.join(process_dir, "Vessel_16.nii.gz"), "Vessel16.nii.gz")):
+                if os.path.isfile(_src):
+                    shutil.copy(_src, os.path.join(vessel_infer_dir, _name))
+                else:
+                    logger.error("vessel NIfTI missing for delivery: %s", _src)
 
             # The previous vessel run was imported when its callback returned
             # (the platform imports synchronously and runs are serialized), so
@@ -479,14 +496,35 @@ def aneurysm_postprocess(
         # after rdx upload — container path must mirror it so the platform
         # flips the case from "running" to "done". Backend schema accepts
         # both aneurysm_model and vessel_model.
-        _notify_platform_complete(aneurysm_json_file, "aneurysm_model", platform_run_id)
+        notified = [_notify_platform_complete(aneurysm_json_file, "aneurysm_model", platform_run_id)]
         if os.path.isfile(vessel_json_file):
             # the same id as aneurysm's: one request, two results (RADAX-1152)
-            _notify_platform_complete(vessel_json_file, "vessel_model", platform_run_id)
+            notified.append(_notify_platform_complete(vessel_json_file, "vessel_model", platform_run_id))
 
         # ── 7. Followup — CP9 ────────────────────────────────────────────
         if input_json:
             logger.info("Followup skipped — CP9")
+
+        # ── 8. The delivered files in the case folder, then the folder down to what is worth keeping ──
+        # (2026-12-01) The result folder is keyed by Study Instance UID and inference id: from a case it is hard
+        # to find, so the case folder keeps the same files. Both after the callbacks: neither may delay what the
+        # platform gets. Neither is fatal, the delivery is done; without the copy, or after a callback that
+        # failed, the case folder is left whole.
+        delivered = [("aneurysm_model", aneurysm_inference_id, aneurysm_infer_dir)]
+        if vessel_infer_dir:
+            delivered.append(("vessel_model", vessel_inference_id, vessel_infer_dir))
+        try:
+            copied = _keep_delivered_copy(path_nnunet, study_instance_uid, delivered, upload_dir, platform_run_id)
+        except Exception as exc:  # noqa: BLE001
+            copied = False
+            logger.error("[result copy] %s: %s (case folder left as it is)", process_dir, exc, exc_info=True)
+        if False in notified:
+            logger.warning("[cleanup] a platform callback failed: case folder left as it is")
+        elif copied and os.environ.get("ANEURYSM_PROCESS_CLEANUP", "1") == "1":
+            try:
+                _cleanup_process_dir(process_dir, keep_also=(output_dir,))
+            except Exception as exc:  # noqa: BLE001  (delivered already: a cleanup failure must not fail the case)
+                logger.error("[cleanup] %s: %s", process_dir, exc, exc_info=True)
 
         logger.info("[postprocess] %s done (%.0fs)", study_id, time.time() - t0)
         return True
@@ -494,6 +532,118 @@ def aneurysm_postprocess(
     except Exception as exc:
         logger.error("[postprocess] %s failed: %s", study_id, exc, exc_info=True)
         return False
+
+
+# ── Case folder after a delivered run (2026-12-01) ─────────────────────────
+# Kept: every model's output NIfTI (brain mask, gate vessel, vessel and Vessel16, aneurysm probability and
+# prediction, SynthSeg, MIP predictions), the input NIfTI and DICOM, DICOM-SEG, prediction.json, the LoRA judge's
+# pictures and record, the copy of what was delivered (nnUNet/result), and the few files a postprocess-only rerun
+# reads (Image_nii/Pred and /Vessel for the two SEG builders, Image_reslice/MIP_*_pred, excel). Everything else goes: the nnU-Net stage inputs (Image,
+# Image_bn, Ones, Ones_native, Normalized_Image), the raw stage outputs (Brain, Vessel, DeepAneurysm_00001),
+# resampled and duplicate copies, and the MIP image volumes.
+_KEEP_FILES = frozenset((
+    "MRA_BRAIN.nii.gz", "Vessel.nii.gz", "Vessel_16.nii.gz",
+    "synthseg/MRA_BRAIN_synthseg33_native.nii.gz", "synthseg/MRA_BRAIN_resample_synthseg33_1mm.nii.gz",
+    "synthseg/MRA_BRAIN_resample_synthseg.nii.gz",
+    "nnUNet/Pred.nii.gz", "nnUNet/Prob.nii.gz", "nnUNet/brain_mask.nii.gz", "nnUNet/Vessel.nii.gz",
+    "nnUNet/Vessel_16.nii.gz", "nnUNet/SynthSEG.nii.gz", "nnUNet/MIP_Pitch_pred.nii.gz", "nnUNet/MIP_Yaw_pred.nii.gz",
+    "nnUNet/rdx_aneurysm_pred_json.json", "nnUNet/rdx_vessel_dilated_json.json", "nnUNet/aneurysm_gate.json",
+    "nnUNet/lora_cand.nii.gz", "nnUNet/Image_nii/Pred.nii.gz", "nnUNet/Image_nii/Vessel.nii.gz",
+    "nnUNet/Image_reslice/MIP_Pitch_pred.nii.gz", "nnUNet/Image_reslice/MIP_Yaw_pred.nii.gz",
+))
+_KEEP_DIRS = ("nnUNet/Dicom", "nnUNet/LoRA", "nnUNet/excel", "nnUNet/result")   # kept whole
+
+
+def _keep_delivered_copy(path_nnunet, study_instance_uid, delivered, upload_dir, platform_run_id):
+    """Copy what this run delivered to nnUNet/result/<study uid>/<model>/<inference id>/ and record in
+    nnUNet/result/result.json where it went. Raises on any failure (the caller then leaves the case folder whole)."""
+    import json as _json
+    import re as _re
+    safe = _re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+    for v in [study_instance_uid] + [i for _, i, _ in delivered]:
+        if not safe.match(str(v)):
+            raise ValueError("not a single safe path component: %r" % (v,))
+    root = os.path.join(path_nnunet, "result")
+    if os.path.islink(root):
+        raise ValueError("%s is a link" % root)
+    os.makedirs(root, exist_ok=True)
+    root_real = os.path.realpath(root)
+    if not root_real.startswith(os.path.realpath(path_nnunet) + os.sep):
+        raise ValueError("%s is not inside %s" % (root_real, path_nnunet))
+    rec = dict(study_instance_uid=study_instance_uid, upload_dir=upload_dir, platform_run_id=platform_run_id or "",
+               time=time.strftime("%Y-%m-%dT%H:%M:%S%z"), delivered=[])
+    for model, inference_id, src in delivered:
+        dst = os.path.join(root, study_instance_uid, model, inference_id)
+        dst_real, src_real = os.path.realpath(dst), os.path.realpath(src)
+        if not dst_real.startswith(root_real + os.sep) or dst_real == src_real \
+                or dst_real.startswith(src_real + os.sep) or src_real.startswith(dst_real + os.sep):
+            raise ValueError("copy destination %s would leave %s or alias %s" % (dst_real, root_real, src_real))
+        if os.path.lexists(dst):
+            shutil.rmtree(dst)
+        shutil.copytree(src, dst, symlinks=True)
+        rec["delivered"].append(dict(model=model, inference_id=inference_id, result_path=src,
+                                     copy=os.path.relpath(dst, path_nnunet), files=sorted(os.listdir(dst))))
+    tmp = os.path.join(root, "result.json.tmp")
+    with open(tmp, "w", encoding="utf-8") as fo:
+        _json.dump(rec, fo, ensure_ascii=False, indent=1)
+    os.replace(tmp, os.path.join(root, "result.json"))
+    return True
+
+
+def _cleanup_process_dir(process_dir, keep_also=()):
+    """Delete from a delivered case folder everything not listed in _KEEP_FILES / _KEEP_DIRS. Only inside the
+    folder itself: symbolic links are removed as links, never followed, and every deletion goes through the
+    descriptor of the folder it is in. A folder in keep_also (the run's output_dir) is kept whole when it is inside
+    the case folder; when it is the case folder itself nothing is deleted."""
+    root = os.path.realpath(process_dir)
+    if root.count(os.sep) < 3 or not os.path.isfile(os.path.join(root, "nnUNet", "Pred.nii.gz")) \
+            or not os.path.isfile(os.path.join(root, "nnUNet", "result", "result.json")):
+        logger.warning("[cleanup] %s does not look like a delivered aneurysm case folder; left as it is", process_dir)
+        return
+
+    keep_dirs = list(_KEEP_DIRS)
+    for extra in keep_also:
+        if not extra:
+            continue
+        er = os.path.realpath(extra)
+        if er == root:
+            logger.warning("[cleanup] %s is also the output folder; left as it is", process_dir)
+            return
+        if er.startswith(root + os.sep):
+            keep_dirs.append(os.path.relpath(er, root).replace(os.sep, "/"))
+
+    def kept(rel):
+        return rel in _KEEP_FILES or any(rel == d or rel.startswith(d + "/") for d in keep_dirs)
+
+    def holds_kept(rel):      # a folder on the way to something kept
+        return any(k.startswith(rel + "/") for k in _KEEP_FILES) or any(d.startswith(rel + "/") for d in keep_dirs)
+
+    import stat as _stat
+    # Through directory descriptors, never by path: a folder swapped for a link during the walk cannot send a
+    # deletion outside the case folder (fwalk does not descend into links; unlink/rmdir act on the opened folder).
+    n, size = 0, 0
+    for cur, dirs, files, dfd in os.fwalk(root, topdown=False, follow_symlinks=False):
+        rel_cur = os.path.relpath(cur, root).replace(os.sep, "/")
+        rel_cur = "" if rel_cur == "." else rel_cur + "/"
+        for name in files + dirs:
+            rel = rel_cur + name
+            try:
+                st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if _stat.S_ISDIR(st.st_mode):         # a real folder, already emptied bottom-up
+                if not kept(rel) and not holds_kept(rel):
+                    try:
+                        os.rmdir(name, dir_fd=dfd)
+                    except OSError:
+                        pass                         # not empty: something in it is kept, or new
+                continue
+            if kept(rel):
+                continue
+            size += st.st_size
+            os.unlink(name, dir_fd=dfd)          # a file or a link (removed as a link)
+            n += 1
+    logger.info("[cleanup] %s: removed %d files (%.0f MB) not worth keeping", process_dir, n, size / 1e6)
 
 
 def _generate_excel(pred_arr, pred_nii, process_dir, path_nnunet, study_id, v16_arr=None):
