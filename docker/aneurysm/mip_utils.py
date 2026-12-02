@@ -75,6 +75,19 @@ def _nii_img_replace(data, new_img):
 # ── 1. Reslice to isotropic (old util_aneurysm.py lines 88-126) ─────────────
 
 def reslice_nifti_pred_nobrain(path_nii, path_reslice):
+    # The MRA (bilinear), Pred and Vessel (nearest) conforms are independent and scipy releases the GIL in them,
+    # as zlib does in the three saves: each trio runs on three threads, the same files (2026-12-02). The pool
+    # waits for every submitted conform / save on any exit, so nothing of a failed reslice is still writing when
+    # the caller retries or cleans up. RADAI_RESLICE_THREADS=1 runs them one after the other.
+    from concurrent.futures import ThreadPoolExecutor
+    pool = ThreadPoolExecutor(max(1, int(os.environ.get('RADAI_RESLICE_THREADS', '3'))))
+    try:
+        return _reslice_nifti_pred_nobrain_impl(path_nii, path_reslice, pool)
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
+def _reslice_nifti_pred_nobrain_impl(path_nii, path_reslice, _pool_res):
     """Resample MRA + Pred + Vessel to isotropic spacing (Z matched to XY).
 
     Uses nibabel.processing.conform. Output files use same names as input
@@ -110,8 +123,11 @@ def reslice_nifti_pred_nobrain(path_nii, path_reslice):
     # 0.58s (fp32→int16 zlib), for a net loss. Also introduces sub-voxel
     # bilinear shift in ~77% of voxels (visible in high-gradient vessel edges),
     # which is a downside for MIP visualization. Keep MRA on the exact path.
-    new_img_nii = nibabel.processing.conform(
-        img_nii, _target_shape, _target_spacing, order=1)
+    _f_img = _pool_res.submit(nibabel.processing.conform, img_nii, _target_shape, _target_spacing, order=1)
+    if not _fast_reslice:
+        _f_pred = _pool_res.submit(nibabel.processing.conform, pred_nii, _target_shape, _target_spacing, order=0)
+        _f_ves = _pool_res.submit(nibabel.processing.conform, vessel_nii, _target_shape, _target_spacing, order=0)
+    new_img_nii = _f_img.result()
     if _prof_res: _t1 = _t_res.time(); print(f"[reslice] conform_img={_t1-_t:.2f}s"); _t = _t1
 
     if _fast_reslice:
@@ -149,11 +165,9 @@ def reslice_nifti_pred_nobrain(path_nii, path_reslice):
         if _prof_res: _t1 = _t_res.time(); print(f"[reslice] fast_zoom_vessel={_t1-_t:.2f}s"); _t = _t1
     else:
         # ── Slow-but-exact path (original nibabel.processing.conform) ──
-        new_pred_nii = nibabel.processing.conform(
-            pred_nii, _target_shape, _target_spacing, order=0)
+        new_pred_nii = _f_pred.result()
         if _prof_res: _t1 = _t_res.time(); print(f"[reslice] conform_pred={_t1-_t:.2f}s"); _t = _t1
-        new_vessel_nii = nibabel.processing.conform(
-            vessel_nii, _target_shape, _target_spacing, order=0)
+        new_vessel_nii = _f_ves.result()
         if _prof_res: _t1 = _t_res.time(); print(f"[reslice] conform_vessel={_t1-_t:.2f}s"); _t = _t1
 
     conformed_affine = new_img_nii.affine.copy()
@@ -168,12 +182,22 @@ def reslice_nifti_pred_nobrain(path_nii, path_reslice):
         new_vessel_nii.get_fdata().astype(int), conformed_affine, new_vessel_nii.header)
 
     if _prof_res: _t1 = _t_res.time(); print(f"[reslice] build_nifti={_t1-_t:.2f}s"); _t = _t1
-    nib.save(fixed_img_nii, os.path.join(path_reslice, 'MRA_BRAIN.nii.gz'))
-    if _prof_res: _t1 = _t_res.time(); print(f"[reslice] save_MRA={_t1-_t:.2f}s"); _t = _t1
-    nib.save(fixed_pred_nii, os.path.join(path_reslice, 'Pred.nii.gz'))
-    if _prof_res: _t1 = _t_res.time(); print(f"[reslice] save_Pred={_t1-_t:.2f}s"); _t = _t1
-    nib.save(fixed_vessel_nii, os.path.join(path_reslice, 'Vessel.nii.gz'))
-    if _prof_res: _t1 = _t_res.time(); print(f"[reslice] save_Vessel={_t1-_t:.2f}s")
+    import tempfile
+    from concurrent.futures import wait as _wait_all
+    _tmp = tempfile.mkdtemp(prefix='.reslice-', dir=path_reslice)
+    _saves = []
+    try:
+        _saves = [_pool_res.submit(nib.save, fixed_pred_nii, os.path.join(_tmp, 'Pred.nii.gz')),
+                  _pool_res.submit(nib.save, fixed_vessel_nii, os.path.join(_tmp, 'Vessel.nii.gz'))]
+        nib.save(fixed_img_nii, os.path.join(_tmp, 'MRA_BRAIN.nii.gz'))
+        _saves[0].result()
+        _saves[1].result()
+        for _n in ('MRA_BRAIN.nii.gz', 'Pred.nii.gz', 'Vessel.nii.gz'):
+            os.replace(os.path.join(_tmp, _n), os.path.join(path_reslice, _n))
+    finally:
+        _wait_all(_saves)       # no save still writing into the folder removed next
+        shutil.rmtree(_tmp, ignore_errors=True)
+    if _prof_res: _t1 = _t_res.time(); print(f"[reslice] save_all={_t1-_t:.2f}s")
 
     logger.info("Reslice done: %s -> isotropic (%d, %d, %d)",
                 img_nii.shape, x_i, y_i, new_y_i)
@@ -719,11 +743,22 @@ def _create_MIP_pred_impl(path_dcm, path_nii, path_png, gpu_num, create_label_mi
 
             # ── Pred occlusion (reuses rotated_vessel — no re-rotation) ──
             new_pred_slice = torch.zeros((y_i, x_i), dtype=torch.int16, device=_device)
+            # Nearest-neighbour rotation commutes with picking one label (each output voxel is one source voxel,
+            # value and all): the label map is rotated once per angle and each lesion taken from it -- the same
+            # voxels as rotating each lesion's own mask, one rotation of the volume per angle instead of one per
+            # lesion (2026-12-02).
+            # The label map goes into the rotation as a uint8 copy made for it and dropped right after, as each
+            # lesion's uint8 mask did before: the rotation takes the GPU memory it took (on a 24 GB card a
+            # large volume's MIP already falls back to fp16 / downsampled when memory runs out, and which
+            # fallback it takes must not change).
+            rotated_pred_all = None
+            if pred_num:
+                pred_u8 = translated_pred.to(torch.uint8) if pred_num < 256 else translated_pred
+                rotated_pred_all = _rotation_3d(pred_u8, axis, -float(ang), expand=True, label=True, gpu=gpu_num)
+                del pred_u8
             for j in range(pred_num):
-                pred_one = (translated_pred == j + 1).to(torch.uint8)
-
-                rotated_pred_one = _rotation_3d(
-                    pred_one, axis, -float(ang), expand=True, label=True, gpu=gpu_num)
+                # bool read as uint8 in place: the same 0/1 values without a second copy
+                rotated_pred_one = (rotated_pred_all == j + 1).view(torch.uint8)
 
                 pred_z = rotated_pred_one.sum(dim=(0, 1))
                 # reshape, not squeeze: one slice deep at this angle made it 0-d
@@ -778,6 +813,7 @@ def _create_MIP_pred_impl(path_dcm, path_nii, path_png, gpu_num, create_label_mi
                 cover_ranges_pred[count, j] = cover_range
 
             new_pred[:, :, count] = new_pred_slice
+            del rotated_pred_all
 
         # Download to CPU
         MIP_vessels = torch.stack(MIP_vessels_list, dim=-1).cpu().numpy().astype('int16')
