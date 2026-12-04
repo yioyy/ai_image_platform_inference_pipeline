@@ -496,6 +496,10 @@ def _img_to_MIPdicom(dcm, img, tag, series, SE, angle, count, fixed_slice_thickn
     sopiu = dcm[0x08, 0x0018].value
     new_sopiu = _mip_uid(sopiu, str(series) + str(angle))
     dcm[0x08, 0x0018].value = new_sopiu
+    # The file meta names the instance the file holds; the template's still named the MRA slice (2026-12-04).
+    file_meta = getattr(dcm, 'file_meta', None)
+    if file_meta is not None and 'MediaStorageSOPInstanceUID' in file_meta:
+        file_meta.MediaStorageSOPInstanceUID = new_sopiu
 
     PixelSpacing = dcm[0x28, 0x0030].value
     ImagePosition = dcm[0x20, 0x0032].value
