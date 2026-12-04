@@ -419,6 +419,18 @@ class _CreateMIP:
         return mip_img_np
 
 
+def _mip_uid(base, suffix):
+    """The MIP's UID made from the MRA's: base + '.' + suffix, as it always was, when that is a valid UID (at most 64
+    characters); otherwise -- a long MRA UID made 67-68 characters, past DICOM's limit (2026-12-04) -- the UID 2.25.<n>
+    of the name-based UUID (v5) of that over-long string: the same input gives the same UID (a rerun still replaces its
+    own series), at most 44 characters."""
+    import uuid
+    uid = str(base) + '.' + suffix
+    if len(uid) <= 64:
+        return uid
+    return '2.25.' + str(uuid.uuid5(uuid.NAMESPACE_OID, uid).int)
+
+
 def _img_to_MIPdicom(dcm, img, tag, series, SE, angle, count, fixed_slice_thickness=None,
                      pixel_spacing=None, derivation=None):
     """Write MIP image into DICOM template. Old lines 184-251.
@@ -479,10 +491,10 @@ def _img_to_MIPdicom(dcm, img, tag, series, SE, angle, count, fixed_slice_thickn
         pass
 
     seriesiu = dcm[0x20, 0x000E].value
-    new_seriesiu = seriesiu + '.' + str(series)
+    new_seriesiu = _mip_uid(seriesiu, str(series))
     dcm[0x20, 0x000E].value = new_seriesiu
     sopiu = dcm[0x08, 0x0018].value
-    new_sopiu = sopiu + '.' + str(series) + str(angle)
+    new_sopiu = _mip_uid(sopiu, str(series) + str(angle))
     dcm[0x08, 0x0018].value = new_sopiu
 
     PixelSpacing = dcm[0x28, 0x0030].value
