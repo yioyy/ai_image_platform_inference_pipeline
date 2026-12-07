@@ -22,6 +22,12 @@ Env:
                                Only the exact value "v4" opts out (apply the C.5 v4 neck filter instead), and
                                even then the case fails if v4 cannot run. Any other value is treated as fail.
   ANEURYSM_GATE_PREDICT_MASK   ones (default, = evaluation) | range
+  ANEURYSM_MODEL               single (default): Stage C is the Dataset080 fold 13 model, as before
+                               ens4: the mean of four brain-normalised models (ens_stage.py), with its own thresholds.
+                               A case runs the single model, with the single model's thresholds, when ens4 cannot run
+                               (a file missing, not on TensorRT) or fails on it; the log and aneurysm_gate.json say so.
+  ANEURYSM_ENS_LOC_THRESHOLDS  ICA:0.91,MCA:0.96,ACA:0.69,posterior:0.73   (strict >; ens4 with its four default members)
+  ANEURYSM_ENS_FALLBACK        single (default) | anything else: when ens4 cannot run or fails, the case fails
 """
 import json
 import logging
@@ -37,6 +43,54 @@ import gate_r3b as G
 logger = logging.getLogger("aneurysm.r3b")
 LORA_THR = 2.0265     # O5g9_ax9_exp2w epoch 3, pooled 4-fold OOF q0.5 (lora519/report/oof5g9/oof_thresholds.csv)
 LORA_VOTE = 3
+SINGLE_THRESHOLDS = "ICA:0.87,MCA:0.85,ACA:0.66,posterior:0.81"
+# ens4 = pl2 + ps1 + sz1r + szcF, new vessel + LoRA: the rule the single model's thresholds came from (SHH table A =
+# E85, ws2040 ens_eval_20261126/ens_eval_v3bn.log, step Ev3bnL): SHH 276/306 lesions, 130 FP (single model 276/306, 142)
+ENS_THRESHOLDS = "ICA:0.91,MCA:0.96,ACA:0.69,posterior:0.73"
+ENS_MEMBERS = ("pl2", "ps1", "sz1r", "szcF")
+
+
+def ens_thresholds():
+    """The ensemble's four territory thresholds, each a number strictly between 0 and 1 (ValueError otherwise: a NaN
+    would pass every comparison as 'not above' and drop that territory's lesions without a word)."""
+    text = os.environ.get("ANEURYSM_ENS_LOC_THRESHOLDS", ENS_THRESHOLDS)
+    th = {}
+    try:
+        for part in text.split(","):
+            k, v = part.split(":")
+            k = k.strip()
+            if k in th:                  # read entry by entry: a repeated territory is not silently overwritten
+                raise ValueError("%s twice" % k)
+            th[k] = float(v)
+        ok = sorted(th) == sorted(G.TERRITORIES) and all(np.isfinite(v) and 0.0 < v < 1.0 for v in th.values())
+    except ValueError:
+        ok = False
+    if not ok:
+        raise ValueError("ANEURYSM_ENS_LOC_THRESHOLDS=%r is not one threshold between 0 and 1 for each of %s"
+                         % (text, ", ".join(G.TERRITORIES)))
+    return th
+
+
+def stage_c_model():
+    """The Stage C model of this case: ('single', None), ('ens4', None), or ('single', why) when ens4 was asked for
+    (ANEURYSM_MODEL=ens4) and cannot run."""
+    want = os.environ.get("ANEURYSM_MODEL", "single").strip().lower()
+    if want in ("", "single"):
+        return "single", None
+    if want != "ens4":
+        return "single", "ANEURYSM_MODEL=%r is neither single nor ens4" % want
+    try:
+        import ens_stage
+        miss = ens_stage.missing()
+        if not miss and ens_stage.members() != ENS_MEMBERS and not os.environ.get("ANEURYSM_ENS_LOC_THRESHOLDS"):
+            miss = ["ANEURYSM_ENS_LOC_THRESHOLDS for the members %s (the built-in thresholds are for %s)"
+                    % (",".join(ens_stage.members()), ",".join(ENS_MEMBERS))]
+        ens_thresholds()
+    except Exception as exc:  # noqa: BLE001
+        return "single", "ens4 cannot be set up: %r" % (exc,)
+    if miss:
+        return "single", "ens4 needs " + "; ".join(miss)
+    return "ens4", None
 
 
 def _post(url, payload, timeout):
@@ -169,16 +223,48 @@ def stage_c(inf, process_dir, path_nnunet, path_vessel_dir, path_normimg, aneury
     for pth in (pred, partial):
         if os.path.exists(pth):
             os.remove(pth)
-    th = G.parse_thresholds(os.environ.get("ANEURYSM_LOC_THRESHOLDS", "ICA:0.87,MCA:0.85,ACA:0.66,posterior:0.81"))
+    th_single = G.parse_thresholds(os.environ.get("ANEURYSM_LOC_THRESHOLDS", SINGLE_THRESHOLDS))
+    model, model_note = stage_c_model()
+    ens_policy = os.environ.get("ANEURYSM_ENS_FALLBACK", "single")
+    if model_note:
+        if ens_policy != "single":      # the same policy whether ens4 cannot start or fails on the case
+            raise RuntimeError("%s (ANEURYSM_ENS_FALLBACK=%s: the case fails)" % (model_note, ens_policy))
+        logger.error("[r3b] %s: this case runs the single model", model_note)
+    th_ens = ens_thresholds() if model == "ens4" else None
     d_out = path_vessel_dir
 
     # ── Stage C on the gate vessel, cut at the lower line ─────────────
     t = time.time()
-    inf.predict_3d(path_normimg, d_out, process_dir, aneurysm_model,
-                   folds=(13,), checkpoint="checkpoint_best.pth", plans_json="nnUNetPlans_5L-b900.json", batch_size=112)
+    # The two models' probabilities are on different scales and read against different thresholds, so each has its
+    # own file: DeepAneurysm_00001.nii.gz is only ever the single model's (predict_3d writes it, and skips a case
+    # whose output is already there, as before), DeepAneurysm_00001_ens4.nii.gz only ever the ensemble's (always
+    # recomputed, moved into place when complete). Whatever interrupted an earlier attempt, neither can be read as
+    # the other.
+    src = os.path.join(process_dir, "DeepAneurysm_00001.nii.gz")
+    ens_timing = None
+    if model == "ens4":
+        import ens_stage
+        src_ens = os.path.join(process_dir, "DeepAneurysm_00001_ens4.nii.gz")
+        try:
+            if os.path.exists(src_ens):
+                os.remove(src_ens)
+            ens_timing = ens_stage.predict(process_dir, brain, os.path.join(d_out, "DeepAneurysm_00001_0000.nii.gz"), src_ens,
+                                           os.path.join(path_normimg, "DeepAneurysm_00001_0000.nii.gz"))
+            src = src_ens
+        except Exception as exc:  # noqa: BLE001
+            if ens_policy != "single":
+                raise
+            logger.error("[r3b] ens4 failed on this case, which runs the single model: %s", exc, exc_info=True)
+            model, model_note = "single", "ens4 failed: %r" % (exc,)
+    if model == "single":
+        if model_note and os.path.exists(src):
+            # standing in for the ensemble: predict now, not an earlier attempt's map (predict_3d would skip the case)
+            os.remove(src)
+        inf.predict_3d(path_normimg, d_out, process_dir, aneurysm_model,
+                       folds=(13,), checkpoint="checkpoint_best.pth", plans_json="nnUNetPlans_5L-b900.json", batch_size=112)
+    th = th_ens if model == "ens4" else th_single
     T["predict_c"] = round(time.time() - t, 1)
     t = time.time()
-    src = os.path.join(process_dir, "DeepAneurysm_00001.nii.gz")
     uncut = os.path.join(path_nnunet, "Prob_uncut.nii.gz")
     if os.environ.get("ANEURYSM_KEEP_UNCUT", "0") == "1":
         shutil.copy(src, uncut)
@@ -189,6 +275,12 @@ def stage_c(inf, process_dir, path_nnunet, path_vessel_dir, path_normimg, aneury
     pa = np.asanyarray(prob_nii.dataobj)
     if pa.shape != brain.shape:
         raise RuntimeError("Prob %s vs brain mask %s" % (pa.shape, brain.shape))
+    if model == "ens4":
+        # The ensemble's file is float32 (its probabilities are never scaled into the MRA's integer type). The
+        # files derived from prob_nii below (Prob, lora_cand, Pred) keep the header they have with the single model,
+        # whose probability file carries the header of Normalized_Image.
+        like = nib.load(os.path.join(path_normimg, "DeepAneurysm_00001_0000.nii.gz"))
+        prob_nii = nib.Nifti1Image(pa, prob_nii.affine, like.header.copy())
     cut = G.cut_below(pa, ax, sign, L["line"]).astype(pa.dtype)
     nib.save(inf.nii_replace(prob_nii, cut), os.path.join(path_nnunet, "Prob.nii.gz"))
     prob_c = inf.flip_to_cnn(cut, prob_nii, qfac_both=True)     # = what Prob.nii.gz reads back (same dtype, no scaling)
@@ -281,11 +373,12 @@ def stage_c(inf, process_dir, path_nnunet, path_vessel_dir, path_normimg, aneury
                 logger.error("[r3b] LoRA unavailable and C.5 v4 could not run (%s): the judge failure stands, failing the case",
                              (fallback or {}).get("reason", "no usable SynthSeg"))
         T["total_c"] = round(time.time() - t_all, 1)
-        rec = dict(pipeline="r3b", lines=L, thresholds=th, lesions=les, lora=lora, fallback_v4=fallback, timing=T)
+        rec = dict(pipeline="r3b", model=model, model_note=model_note, ens_timing=ens_timing, lines=L, thresholds=th,
+                   lesions=les, lora=lora, fallback_v4=fallback, timing=T)
         with open(os.path.join(path_nnunet, "aneurysm_gate.json"), "w", encoding="utf-8") as fo:
             json.dump(rec, fo, ensure_ascii=False, indent=1, default=str)
-        logger.info("[r3b] top4 %d, above threshold %d, LoRA removed %d, final %d | %s",
-                    len(les), len(judged), sum(1 for x in judged if x.get("lora_kill")), len(kept), T)
+        logger.info("[r3b] top4 %d, above threshold %d, LoRA removed %d, final %d | %s | model %s",
+                    len(les), len(judged), sum(1 for x in judged if x.get("lora_kill")), len(kept), T, model)
         # fail-closed: a judge failure fails the case unless an explicit v4 fallback was actually applied. Any other
         # policy value (fail, a typo, empty) fails too.
         v4_applied = lora_policy == "v4" and bool(fallback) and "cutoff" in fallback
